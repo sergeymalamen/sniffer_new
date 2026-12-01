@@ -1,7 +1,8 @@
 name: GHP MM-08
-version: "1.0.4"
+version: "1.0.5"
 slug: ghp-mm
 description: Modbus to MQTT bridge
+
 startup: services
 boot: auto
 init: false
@@ -10,6 +11,8 @@ arch:
   - aarch64
   - amd64
   - armv7
+
+uart: true
 
 options:
   mqtt_host: core-mosquitto
