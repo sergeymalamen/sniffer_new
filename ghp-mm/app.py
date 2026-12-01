@@ -1,5 +1,8 @@
 from pymodbus.client import ModbusSerialClient
+import pymodbus
 import paho.mqtt.publish as publish
+
+print("PyModbus version:", pymodbus.__version__)
 import time
 
 client = ModbusSerialClient(
