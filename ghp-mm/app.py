@@ -1,25 +1,34 @@
 from pymodbus.client import ModbusSerialClient
 import paho.mqtt.publish as publish
+import time
 
 client = ModbusSerialClient(
     port='/dev/ttyUSB0',
-    baudrate=9600
+    baudrate=9600,
+    timeout=1
 )
 
-client.connect()
+if not client.connect():
+    raise Exception("Не удалось подключиться к Modbus")
 
 while True:
 
     rr = client.read_holding_registers(
         address=0,
         count=1,
-        slave=1
+        device_id=1
     )
 
-    value = rr.registers[0]
+    if not rr.isError():
 
-    publish.single(
-        "ghp/temp",
-        value,
-        hostname="core-mosquitto"
-    )
+        value = rr.registers[0]
+
+        publish.single(
+            "ghp/temp",
+            payload=value,
+            hostname="core-mosquitto"
+        )
+
+        print(f"Published: {value}")
+
+    time.sleep(10)
