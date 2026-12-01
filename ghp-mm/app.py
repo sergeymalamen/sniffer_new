@@ -1,15 +1,15 @@
 from pymodbus.client import ModbusSerialClient
 import pymodbus
-import paho.mqtt.publish as publish
+import inspect
 
 print("PyModbus version:", pymodbus.__version__)
-import time
-
 client = ModbusSerialClient(
     port='/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0',
     baudrate=9600,
     timeout=1
 )
+
+print(inspect.signature(client.read_holding_registers))
 
 if not client.connect():
     raise Exception("Не удалось подключиться к Modbus")
