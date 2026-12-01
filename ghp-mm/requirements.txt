@@ -1,2 +1,3 @@
 pymodbus
 paho-mqtt
+pyserial
