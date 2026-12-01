@@ -3,7 +3,7 @@ import paho.mqtt.publish as publish
 import time
 
 client = ModbusSerialClient(
-    port='/dev/ttyUSB0',
+    port='/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0',
     baudrate=9600,
     timeout=1
 )
