@@ -11,6 +11,9 @@ ser = serial.Serial(
 
 print(f"Порт открыт: {PORT}")
 
+printed = False
+
+
 def split_frames(data):
     starts = {0xF0, 0xFB, 0xE0}
 
@@ -33,34 +36,57 @@ def split_frames(data):
 
 while True:
 
-    data = ser.read(1024)
+    try:
 
-    if not data:
-        continue
+        data = ser.read(1024)
 
-    frames = split_frames(data)
+        if not data:
+            continue
 
-    for frame in frames:
+        frames = split_frames(data)
 
-        if (
-            len(frame) >= 4 and
-            frame[0] == 0xE0 and
-            frame[1] == 0x10 and
-            frame[2] == 0x1F and
-            frame[3] == 0x50
-        ):
+        for frame in frames:
 
-            print("\n=== E0_1F50 ===")
+            if len(frame) < 4:
+                continue
+
+            if not (
+                frame[0] == 0xE0 and
+                frame[1] == 0x10 and
+                frame[2] == 0x1F and
+                frame[3] == 0x50
+            ):
+                continue
+
+            if printed:
+                continue
+
+            printed = True
+
+            print("\n" + "=" * 80)
+            print("E0_1F50 RAW FRAME")
+            print("=" * 80)
             print(frame.hex(" "))
+
+            print("\nDecoded words:\n")
 
             for i in range(0, len(frame) - 1, 2):
 
-                value = (frame[i] << 8) | frame[i + 1]
+                b1 = frame[i]
+                b2 = frame[i + 1]
+
+                big = (b1 << 8) | b2
+                little = (b2 << 8) | b1
 
                 print(
                     f"[{i//2:02d}] "
-                    f"0x{value:04X} "
-                    f"({value})"
+                    f"bytes={b1:02X} {b2:02X} "
+                    f"big={big:5d} "
+                    f"little={little:5d}"
                 )
 
-    time.sleep(0.1)
+        time.sleep(0.1)
+
+    except Exception as e:
+        print(f"Ошибка: {e}")
+        time.sleep(5)
