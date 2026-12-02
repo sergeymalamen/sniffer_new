@@ -1,29 +1,79 @@
+import json
 import serial
 import struct
 import time
-import json
 import paho.mqtt.client as mqtt
 
-PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
+CONFIG_FILE = "/data/options.json"
 
-MQTT_HOST = "core-mosquitto"
-MQTT_PORT = 1883
+PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
 
 buffer = bytearray()
 last_data = {}
 
-mqtt_client = mqtt.Client()
-mqtt_client.connect(MQTT_HOST, MQTT_PORT, 60)
-mqtt_client.loop_start()
+
+# ------------------------
+# Загрузка настроек аддона
+# ------------------------
+
+try:
+    with open(CONFIG_FILE, "r") as f:
+        options = json.load(f)
+
+    MQTT_HOST = options.get("mqtt_host", "core-mosquitto")
+    MQTT_PORT = options.get("mqtt_port", 1883)
+
+except Exception as e:
+
+    print(f"Ошибка загрузки options.json: {e}")
+
+    MQTT_HOST = "core-mosquitto"
+    MQTT_PORT = 1883
 
 
-def modbus_crc16(data: bytes) -> int:
+# ------------------------
+# MQTT
+# ------------------------
+
+mqtt_client = None
+
+try:
+
+    print(f"Подключение MQTT: {MQTT_HOST}:{MQTT_PORT}")
+
+    mqtt_client = mqtt.Client()
+
+    mqtt_client.connect(
+        MQTT_HOST,
+        MQTT_PORT,
+        60
+    )
+
+    mqtt_client.loop_start()
+
+    print("MQTT подключен")
+
+except Exception as e:
+
+    print(f"Ошибка MQTT: {e}")
+
+    mqtt_client = None
+
+
+# ------------------------
+# CRC
+# ------------------------
+
+def modbus_crc16(data):
+
     crc = 0xFFFF
 
     for pos in data:
+
         crc ^= pos
 
         for _ in range(8):
+
             if crc & 1:
                 crc >>= 1
                 crc ^= 0xA001
@@ -33,29 +83,54 @@ def modbus_crc16(data: bytes) -> int:
     return crc
 
 
-def verify_modbus_crc(data: bytes) -> bool:
+def verify_modbus_crc(data):
 
     if len(data) < 4:
         return False
 
-    received_crc = struct.unpack("<H", data[-2:])[0]
-    calculated_crc = modbus_crc16(data[:-2])
+    received_crc = struct.unpack(
+        "<H",
+        data[-2:]
+    )[0]
+
+    calculated_crc = modbus_crc16(
+        data[:-2]
+    )
 
     return received_crc == calculated_crc
 
+
+# ------------------------
+# MQTT publish
+# ------------------------
 
 def publish_register(addr, payload):
 
     topic = f"GHP/10/240/{addr}"
 
-    mqtt_client.publish(
-        topic,
-        json.dumps(list(payload)),
-        retain=True
-    )
+    text = json.dumps(list(payload))
 
     print(f"MQTT -> {topic}")
+    print(text)
 
+    if mqtt_client is not None:
+
+        try:
+
+            mqtt_client.publish(
+                topic,
+                text,
+                retain=True
+            )
+
+        except Exception as e:
+
+            print(f"MQTT publish error: {e}")
+
+
+# ------------------------
+# Register processing
+# ------------------------
 
 def process_register(addr, payload):
 
@@ -65,14 +140,13 @@ def process_register(addr, payload):
 
         publish_register(addr, payload)
 
-        print(f"NEW {addr}: {payload}")
-
         return
 
     if last_data[addr] != payload:
 
         print("=" * 80)
-        print(f"CHANGED {addr}")
+        print(f"ADDR {addr} CHANGED")
+
         print(f"OLD: {last_data[addr]}")
         print(f"NEW: {payload}")
 
@@ -80,6 +154,10 @@ def process_register(addr, payload):
 
         last_data[addr] = payload
 
+
+# ------------------------
+# Decoder
+# ------------------------
 
 def decode_buffer(buf):
 
@@ -105,12 +183,10 @@ def decode_buffer(buf):
 
         func = buf[1]
 
-        #
-        # WRITE MULTIPLE REGISTERS
-        #
         if func == 16:
 
             byte_count = buf[6]
+
             packet_size = byte_count + 9
 
             if len(buf) < packet_size:
@@ -120,7 +196,10 @@ def decode_buffer(buf):
 
             if verify_modbus_crc(packet):
 
-                addr = struct.unpack(">H", packet[2:4])[0]
+                addr = struct.unpack(
+                    ">H",
+                    packet[2:4]
+                )[0]
 
                 count = (packet_size - 9) // 2
 
@@ -129,7 +208,10 @@ def decode_buffer(buf):
                     packet[7:-2]
                 )
 
-                process_register(addr, payload)
+                process_register(
+                    addr,
+                    payload
+                )
 
                 buf = buf[packet_size:]
                 continue
@@ -137,18 +219,20 @@ def decode_buffer(buf):
             buf = buf[1:]
             continue
 
-        #
-        # READ REQUEST
-        #
-        if func == 3:
+        elif func == 3:
 
             packet = bytes(buf[:8])
 
             if verify_modbus_crc(packet):
 
-                addr = struct.unpack(">H", packet[2:4])[0]
+                addr = struct.unpack(
+                    ">H",
+                    packet[2:4]
+                )[0]
 
-                print(f"READ REQUEST -> {addr}")
+                print(
+                    f"READ REQUEST -> {addr}"
+                )
 
                 buf = buf[8:]
                 continue
@@ -158,8 +242,10 @@ def decode_buffer(buf):
 
         buf = buf[1:]
 
-    return buf
 
+# ------------------------
+# Main
+# ------------------------
 
 print(f"Порт открыт: {PORT}")
 
@@ -178,17 +264,22 @@ while True:
         data = ser.read(1)
 
         if ser.in_waiting:
-            data += ser.read(ser.in_waiting)
+            data += ser.read(
+                ser.in_waiting
+            )
 
         if data:
 
             buffer += data
 
-            buffer = decode_buffer(buffer)
+            buffer = decode_buffer(
+                buffer
+            )
 
         time.sleep(0.05)
 
     except Exception as e:
 
         print(f"Ошибка: {e}")
+
         time.sleep(1)
