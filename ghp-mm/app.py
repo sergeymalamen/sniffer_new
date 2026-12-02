@@ -22,7 +22,6 @@ def split_frames(data):
     current = bytearray()
 
     for b in data:
-
         if b in starts:
             if current:
                 frames.append(bytes(current))
@@ -41,23 +40,21 @@ def frame_address(frame):
     if len(frame) < 2:
         return "unknown"
 
-    # F0 10 XXXX
+    length = len(frame)
+
     if frame[1] == 0x10 and len(frame) >= 4:
-        return f"{frame[0]:02X}_{frame[2]:02X}{frame[3]:02X}"
+        return f"{frame[0]:02X}_{frame[2]:02X}{frame[3]:02X}_{length}"
 
-    # F0 03 XXXX
     if frame[1] == 0x03 and len(frame) >= 4:
-        return f"{frame[0]:02X}_{frame[2]:02X}{frame[3]:02X}"
+        return f"{frame[0]:02X}_{frame[2]:02X}{frame[3]:02X}_{length}"
 
-    # F0 04
     if frame[1] == 0x04:
-        return f"{frame[0]:02X}_04"
+        return f"{frame[0]:02X}_04_{length}"
 
-    # F0 83
     if frame[1] == 0x83:
-        return f"{frame[0]:02X}_83"
+        return f"{frame[0]:02X}_83_{length}"
 
-    return frame[:4].hex()
+    return f"{frame[:4].hex()}_{length}"
 
 
 while True:
