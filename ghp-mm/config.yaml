@@ -1,7 +1,8 @@
 name: GHP MM-08
-version: "2.2.1"
+version: "2.2.3"
 slug: ghp-mm
-description: Modbus to MQTT bridge
+
+description: GHP MM-08 MQTT bridge
 
 startup: services
 boot: auto
@@ -16,6 +17,8 @@ uart: true
 
 options:
   mqtt_host: core-mosquitto
+  mqtt_port: 1883
 
 schema:
   mqtt_host: str
+  mqtt_port: int
