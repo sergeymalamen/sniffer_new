@@ -67,20 +67,30 @@ def print_register(addr, payload):
     print(f"COUNT: {len(payload)}")
     print(f"DATA : {payload}")
 
-    if addr == 300 and mqtt_client:
+    # Публикуем только известные рабочие регистры
+
+    if addr not in (
+        300,
+        316,
+        332,
+        400,
+        1000
+    ):
+        return
+
+    if mqtt_client:
 
         try:
 
+            topic = f"GHP/10/240/{addr}"
+
             mqtt_client.publish(
-                "GHP/10/240/300",
+                topic,
                 json.dumps(list(payload)),
                 retain=True
             )
 
-            print(
-                "MQTT -> "
-                "GHP/10/240/300"
-            )
+            print(f"MQTT -> {topic}")
 
         except Exception as e:
 
