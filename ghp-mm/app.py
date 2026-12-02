@@ -22,6 +22,7 @@ def split_frames(data):
     current = bytearray()
 
     for b in data:
+
         if b in starts:
             if current:
                 frames.append(bytes(current))
@@ -37,27 +38,26 @@ def split_frames(data):
 
 def frame_address(frame):
 
-    if len(frame) < 2:
-        return "unknown"
+    if len(frame) < 4:
+        return None
 
-    length = len(frame)
+    if frame[0] == 0xE0 and frame[1] == 0x10:
+        return f"E0_{frame[2]:02X}{frame[3]:02X}"
 
-    if frame[1] == 0x10 and len(frame) >= 4:
-        return f"{frame[0]:02X}_{frame[2]:02X}{frame[3]:02X}_{length}"
+    return None
 
-    if frame[1] == 0x03 and len(frame) >= 4:
-        return f"{frame[0]:02X}_{frame[2]:02X}{frame[3]:02X}_{length}"
 
-    if frame[1] == 0x04:
-        return f"{frame[0]:02X}_04_{length}"
+def words(frame):
+    result = []
 
-    if frame[1] == 0x83:
-        return f"{frame[0]:02X}_83_{length}"
+    for i in range(0, len(frame) - 1, 2):
+        result.append((frame[i] << 8) | frame[i + 1])
 
-    return f"{frame[:4].hex()}_{length}"
+    return result
 
 
 while True:
+
     try:
 
         data = ser.read(1024)
@@ -69,40 +69,67 @@ while True:
 
         for frame in frames:
 
-            if len(frame) < 5:
+            addr = frame_address(frame)
+
+            if addr not in (
+                "E0_1F40",
+                "E0_1F50",
+                "E0_1F60"
+            ):
                 continue
 
-            addr = frame_address(frame)
-            hex_frame = frame.hex(" ")
+            current_words = words(frame)
 
             if addr not in known_frames:
 
-                known_frames[addr] = hex_frame
-
-                timestamp = datetime.now().strftime("%H:%M:%S")
+                known_frames[addr] = current_words
 
                 print("\n" + "=" * 80)
-                print(f"[{timestamp}] NEW FRAME")
-                print(f"ADDR : {addr}")
-                print(f"LEN  : {len(frame)}")
-                print(f"DATA : {hex_frame}")
+                print(f"NEW BLOCK {addr}")
 
-            elif known_frames[addr] != hex_frame:
+                for idx, value in enumerate(current_words):
+                    print(
+                        f"[{idx:02d}] "
+                        f"0x{value:04X} "
+                        f"({value})"
+                    )
 
-                timestamp = datetime.now().strftime("%H:%M:%S")
+                continue
 
-                print("\n" + "=" * 80)
-                print(f"[{timestamp}] CHANGED FRAME")
-                print(f"ADDR : {addr}")
-                print(f"LEN  : {len(frame)}")
+            old_words = known_frames[addr]
 
-                print("OLD:")
-                print(known_frames[addr])
+            changed = False
 
-                print("NEW:")
-                print(hex_frame)
+            limit = min(
+                len(old_words),
+                len(current_words)
+            )
 
-                known_frames[addr] = hex_frame
+            for idx in range(limit):
+
+                if old_words[idx] != current_words[idx]:
+
+                    if not changed:
+
+                        changed = True
+
+                        timestamp = datetime.now().strftime("%H:%M:%S")
+
+                        print("\n" + "=" * 80)
+                        print(
+                            f"[{timestamp}] "
+                            f"BLOCK CHANGED {addr}"
+                        )
+
+                    print(
+                        f"[{idx:02d}] "
+                        f"{old_words[idx]} "
+                        f"-> "
+                        f"{current_words[idx]}"
+                    )
+
+            if changed:
+                known_frames[addr] = current_words
 
         time.sleep(0.1)
 
