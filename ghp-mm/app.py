@@ -7,6 +7,7 @@ import paho.mqtt.client as mqtt
 PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
 
 buffer = bytearray()
+last_data = {}
 CONFIG_FILE = "/data/options.json"
 
 try:
@@ -62,20 +63,27 @@ def verify_modbus_crc(data: bytes) -> bool:
 
 def print_register(addr, payload):
 
-    print("=" * 80)
-    print(f"ADDR : {addr}")
-    print(f"COUNT: {len(payload)}")
-    print(f"DATA : {payload}")
+    global last_data
 
-    # Публикуем только известные рабочие регистры
+    if addr not in last_data:
 
-    if addr not in (
-        300,
-        316,
-        332,
-        400,
-        1000
-    ):
+        last_data[addr] = payload
+
+        print("=" * 80)
+        print(f"NEW ADDR : {addr}")
+        print(f"COUNT    : {len(payload)}")
+        print(f"DATA     : {payload}")
+
+    elif last_data[addr] != payload:
+
+        print("=" * 80)
+        print(f"CHANGED ADDR : {addr}")
+        print(f"OLD          : {last_data[addr]}")
+        print(f"NEW          : {payload}")
+
+        last_data[addr] = payload
+
+    else:
         return
 
     if mqtt_client:
@@ -94,10 +102,7 @@ def print_register(addr, payload):
 
         except Exception as e:
 
-            print(
-                f"MQTT publish error: {e}"
-            )
-    
+            print(f"MQTT publish error: {e}")
 
 
 def decode_buffer(buf):
