@@ -1,38 +1,25 @@
-from pymodbus.client import ModbusSerialClient
-import paho.mqtt.publish as publish
+import serial
 import time
 
-client = ModbusSerialClient(
-    port='/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0',
+PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
+
+ser = serial.Serial(
+    port=PORT,
     baudrate=9600,
     timeout=1
 )
 
-if not client.connect():
-    raise Exception("Не удалось подключиться к Modbus")
+print(f"Порт открыт: {PORT}")
 
 while True:
     try:
-        rr = client.read_holding_registers(
-            address=0,
-            count=1,
-            slave=1
-        )
+        data = ser.read(1024)
 
-        print(rr)
+        if data:
+            print(data.hex(" "))
 
-        if not rr.isError():
-            value = rr.registers[0]
-
-            publish.single(
-                "ghp/temp",
-                payload=value,
-                hostname="core-mosquitto"
-            )
-
-            print(f"Published: {value}")
+        time.sleep(0.1)
 
     except Exception as e:
         print(f"Ошибка: {e}")
-
-    time.sleep(10)
+        time.sleep(5)
