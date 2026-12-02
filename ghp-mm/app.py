@@ -1,11 +1,37 @@
 import serial
 import struct
 import time
+import json
+import paho.mqtt.client as mqtt
 
 PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
 
 buffer = bytearray()
+CONFIG_FILE = "/data/options.json"
 
+try:
+
+    with open(CONFIG_FILE, "r") as f:
+        options = json.load(f)
+
+    MQTT_HOST = options.get(
+        "mqtt_host",
+        "core-mosquitto"
+    )
+
+    MQTT_PORT = int(
+        options.get(
+            "mqtt_port",
+            1883
+        )
+    )
+
+except Exception as e:
+
+    print(f"Ошибка чтения options.json: {e}")
+
+    MQTT_HOST = "core-mosquitto"
+    MQTT_PORT = 1883
 
 def modbus_crc16(data: bytes) -> int:
     crc = 0xFFFF
@@ -40,6 +66,28 @@ def print_register(addr, payload):
     print(f"ADDR : {addr}")
     print(f"COUNT: {len(payload)}")
     print(f"DATA : {payload}")
+
+    if addr == 300 and mqtt_client:
+
+        try:
+
+            mqtt_client.publish(
+                "GHP/10/240/300",
+                json.dumps(list(payload)),
+                retain=True
+            )
+
+            print(
+                "MQTT -> "
+                "GHP/10/240/300"
+            )
+
+        except Exception as e:
+
+            print(
+                f"MQTT publish error: {e}"
+            )
+    
 
 
 def decode_buffer(buf):
@@ -121,7 +169,34 @@ def decode_buffer(buf):
         buf = buf[1:]
 
     return buf
+mqtt_client = None
 
+try:
+
+    print(
+        f"MQTT connect: "
+        f"{MQTT_HOST}:{MQTT_PORT}"
+    )
+
+    mqtt_client = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2
+    )
+
+    mqtt_client.connect(
+        MQTT_HOST,
+        MQTT_PORT,
+        60
+    )
+
+    mqtt_client.loop_start()
+
+    print("MQTT connected")
+
+except Exception as e:
+
+    print(f"MQTT error: {e}")
+
+    mqtt_client = None
 
 print(f"Порт открыт: {PORT}")
 
