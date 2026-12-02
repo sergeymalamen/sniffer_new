@@ -1,16 +1,20 @@
 import serial
 import struct
 import time
-import logging
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(message)s"
-)
+import json
+import paho.mqtt.client as mqtt
 
 PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
 
+MQTT_HOST = "core-mosquitto"
+MQTT_PORT = 1883
+
 buffer = bytearray()
+last_data = {}
+
+mqtt_client = mqtt.Client()
+mqtt_client.connect(MQTT_HOST, MQTT_PORT, 60)
+mqtt_client.loop_start()
 
 
 def modbus_crc16(data: bytes) -> int:
@@ -34,19 +38,47 @@ def verify_modbus_crc(data: bytes) -> bool:
     if len(data) < 4:
         return False
 
-    recv_crc = struct.unpack("<H", data[-2:])[0]
+    received_crc = struct.unpack("<H", data[-2:])[0]
+    calculated_crc = modbus_crc16(data[:-2])
 
-    calc_crc = modbus_crc16(data[:-2])
-
-    return recv_crc == calc_crc
+    return received_crc == calculated_crc
 
 
-def print_register(addr, payload):
+def publish_register(addr, payload):
 
-    print("=" * 80)
-    print(f"ADDR : {addr}")
-    print(f"COUNT: {len(payload)}")
-    print(f"DATA : {payload}")
+    topic = f"GHP/10/240/{addr}"
+
+    mqtt_client.publish(
+        topic,
+        json.dumps(list(payload)),
+        retain=True
+    )
+
+    print(f"MQTT -> {topic}")
+
+
+def process_register(addr, payload):
+
+    if addr not in last_data:
+
+        last_data[addr] = payload
+
+        publish_register(addr, payload)
+
+        print(f"NEW {addr}: {payload}")
+
+        return
+
+    if last_data[addr] != payload:
+
+        print("=" * 80)
+        print(f"CHANGED {addr}")
+        print(f"OLD: {last_data[addr]}")
+        print(f"NEW: {payload}")
+
+        publish_register(addr, payload)
+
+        last_data[addr] = payload
 
 
 def decode_buffer(buf):
@@ -74,7 +106,7 @@ def decode_buffer(buf):
         func = buf[1]
 
         #
-        # F0 10 ....
+        # WRITE MULTIPLE REGISTERS
         #
         if func == 16:
 
@@ -93,11 +125,11 @@ def decode_buffer(buf):
                 count = (packet_size - 9) // 2
 
                 payload = struct.unpack(
-                    f">{count}H",
+                    f">{count}h",
                     packet[7:-2]
                 )
 
-                print_register(addr, payload)
+                process_register(addr, payload)
 
                 buf = buf[packet_size:]
                 continue
@@ -106,7 +138,7 @@ def decode_buffer(buf):
             continue
 
         #
-        # F0 03 ....
+        # READ REQUEST
         #
         if func == 3:
 
@@ -116,8 +148,7 @@ def decode_buffer(buf):
 
                 addr = struct.unpack(">H", packet[2:4])[0]
 
-                print("=" * 80)
-                print(f"READ REQUEST : {addr}")
+                print(f"READ REQUEST -> {addr}")
 
                 buf = buf[8:]
                 continue
@@ -160,5 +191,4 @@ while True:
     except Exception as e:
 
         print(f"Ошибка: {e}")
-
         time.sleep(1)
