@@ -92,13 +92,17 @@ def print_register(addr, payload):
 
             topic = f"GHP/10/240/{addr}"
 
-            mqtt_client.publish(
+            result = mqtt_client.publish(
                 topic,
                 json.dumps(list(payload)),
                 retain=True
             )
 
-            print(f"MQTT -> {topic}")
+            print(
+                f"MQTT -> {topic} "
+                f"rc={result.rc} "
+                f"mid={result.mid}"
+            )
 
         except Exception as e:
 
