@@ -22,7 +22,6 @@ def split_frames(data):
     current = bytearray()
 
     for b in data:
-
         if b in starts:
             if current:
                 frames.append(bytes(current))
@@ -37,14 +36,6 @@ def split_frames(data):
 
 
 def frame_address(frame):
-    """
-    Для кадров вида:
-    f0 10 01 2c ...
-    fb 10 07 d0 ...
-    e0 10 1f 40 ...
-    возвращаем:
-    012c, 07d0, 1f40
-    """
 
     if len(frame) < 4:
         return "unknown"
@@ -57,6 +48,7 @@ def frame_address(frame):
 
 while True:
     try:
+
         data = ser.read(1024)
 
         if not data:
@@ -84,9 +76,7 @@ while True:
                 print(f"LEN  : {len(frame)}")
                 print(f"DATA : {hex_frame}")
 
-                continue
-
-            if known_frames[addr] != hex_frame:
+            elif known_frames[addr] != hex_frame:
 
                 timestamp = datetime.now().strftime("%H:%M:%S")
 
@@ -95,10 +85,16 @@ while True:
                 print(f"ADDR : {addr}")
                 print(f"LEN  : {len(frame)}")
 
-                print("OLD  :")
+                print("OLD:")
                 print(known_frames[addr])
 
-                print("NEW  :")
+                print("NEW:")
                 print(hex_frame)
 
-                known_frames
+                known_frames[addr] = hex_frame
+
+        time.sleep(0.1)
+
+    except Exception as e:
+        print(f"Ошибка: {e}")
+        time.sleep(5)
