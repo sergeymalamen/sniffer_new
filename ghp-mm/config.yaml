@@ -1,5 +1,5 @@
 name: GHP MM-08
-version: "1.4.2"
+version: "1.4.3"
 slug: ghp-mm
 description: Modbus to MQTT bridge
 
