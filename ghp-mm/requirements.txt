@@ -1,2 +1,2 @@
 pyserial
-paho-mqtt
+paho-mqtt>=2.0,<3.0
