@@ -5,6 +5,8 @@ import struct
 import time
 import json
 import logging
+from collections import deque
+
 import paho.mqtt.client as mqtt
 
 
@@ -12,7 +14,7 @@ import paho.mqtt.client as mqtt
 # CONFIGURATION
 # ==================================================
 
-VERSION = "2.4.4"
+VERSION = "2.5.0"
 
 CONFIG_FILE = "/data/options.json"
 
@@ -28,9 +30,18 @@ MQTT_PORT = 1883
 MQTT_USER = ""
 MQTT_PASSWORD = ""
 
-MQTT_TOPIC_PREFIX = "GHP/10/240"
+MQTT_PREFIX = "GHP"
 
 READ_DELAY = 0.05
+
+# Время хранения запроса без ответа
+REQUEST_TIMEOUT = 10
+
+# Максимальное количество запросов в очереди
+MAX_PENDING = 32
+
+# Ограничение размера входного буфера
+MAX_BUFFER = 8192
 
 
 # ==================================================
@@ -55,25 +66,19 @@ try:
         options = json.load(f)
 
     MQTT_HOST = options.get(
-        "mqtt_host",
-        MQTT_HOST
+        "mqtt_host", MQTT_HOST
     )
 
     MQTT_PORT = int(
-        options.get(
-            "mqtt_port",
-            MQTT_PORT
-        )
+        options.get("mqtt_port", MQTT_PORT)
     )
 
     MQTT_USER = options.get(
-        "mqtt_user",
-        MQTT_USER
+        "mqtt_user", MQTT_USER
     )
 
     MQTT_PASSWORD = options.get(
-        "mqtt_password",
-        MQTT_PASSWORD
+        "mqtt_password", MQTT_PASSWORD
     )
 
     logger.info("Настройки MQTT загружены")
@@ -91,7 +96,11 @@ except Exception as e:
 
 buffer = bytearray()
 
+# Последние значения регистров
 last_data = {}
+
+# Очередь запросов функции 03
+pending_requests = deque()
 
 mqtt_connected = False
 
@@ -120,12 +129,13 @@ def on_connect(
             "MQTT: подключение установлено"
         )
 
-        # Повторная публикация последних данных
-        # после восстановления соединения
+        # Восстанавливаем последние значения
+        for key, payload in list(last_data.items()):
 
-        for addr, payload in list(last_data.items()):
+            function, addr = key
 
             publish_register(
+                function,
                 addr,
                 payload
             )
@@ -170,30 +180,22 @@ def setup_mqtt():
 
     mqtt_client = mqtt.Client(
         callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-        client_id="ghp_mm08_bridge",
+        client_id="ghp_mm08_dev",
         protocol=mqtt.MQTTv311
     )
 
     mqtt_client.on_connect = on_connect
     mqtt_client.on_disconnect = on_disconnect
 
-    # Авторизация MQTT
-
     if MQTT_USER:
 
         mqtt_client.username_pw_set(
-            username=MQTT_USER,
-            password=MQTT_PASSWORD
+            MQTT_USER,
+            MQTT_PASSWORD
         )
 
         logger.info(
-            "MQTT: авторизация по имени пользователя включена"
-        )
-
-    else:
-
-        logger.warning(
-            "MQTT: имя пользователя не задано"
+            "MQTT: авторизация включена"
         )
 
     mqtt_client.reconnect_delay_set(
@@ -218,13 +220,13 @@ def setup_mqtt():
 # MODBUS CRC16
 # ==================================================
 
-def modbus_crc16(data: bytes) -> int:
+def modbus_crc16(data):
 
     crc = 0xFFFF
 
-    for pos in data:
+    for byte in data:
 
-        crc ^= pos
+        crc ^= byte
 
         for _ in range(8):
 
@@ -240,33 +242,36 @@ def modbus_crc16(data: bytes) -> int:
     return crc
 
 
-def verify_modbus_crc(data: bytes) -> bool:
+def verify_crc(data):
 
     if len(data) < 4:
         return False
 
-    received_crc = struct.unpack(
+    received = struct.unpack(
         "<H",
         data[-2:]
     )[0]
 
-    calculated_crc = modbus_crc16(
+    calculated = modbus_crc16(
         data[:-2]
     )
 
-    return received_crc == calculated_crc
+    return received == calculated
 
 
 # ==================================================
 # MQTT PUBLISH
 # ==================================================
 
-def publish_register(addr, payload):
+def publish_register(function, addr, payload):
 
     if not mqtt_connected:
         return
 
-    topic = f"{MQTT_TOPIC_PREFIX}/{addr}"
+    topic = (
+        f"{MQTT_PREFIX}/"
+        f"{function}/240/{addr}"
+    )
 
     payload_json = json.dumps(
         list(payload)
@@ -285,8 +290,7 @@ def publish_register(addr, payload):
 
             logger.error(
                 f"MQTT publish error: "
-                f"topic={topic} "
-                f"rc={result.rc}"
+                f"{topic} rc={result.rc}"
             )
 
     except Exception as e:
@@ -300,48 +304,175 @@ def publish_register(addr, payload):
 # REGISTER PROCESSING
 # ==================================================
 
-def process_register(addr, payload):
+def process_register(function, addr, payload):
 
-    # Публикуем каждый полученный регистр
+    key = (function, addr)
 
+    # Публикуем каждый полученный пакет
     publish_register(
+        function,
         addr,
         payload
     )
 
-    # Логируем только новые или изменившиеся данные
+    if key not in last_data:
 
-    if addr not in last_data:
-
-        last_data[addr] = payload
+        last_data[key] = payload
 
         logger.info(
-            f"NEW ADDR {addr}: {payload}"
+            f"NEW FUNC={function} "
+            f"ADDR={addr} "
+            f"DATA={payload}"
         )
 
         return
 
-    old_payload = last_data[addr]
+    old_payload = last_data[key]
 
     if old_payload == payload:
         return
 
     logger.info(
-        f"CHANGED ADDR {addr}"
+        f"CHANGED FUNC={function} ADDR={addr}"
     )
 
-    for index, (old, new) in enumerate(
-        zip(old_payload, payload)
+    if len(old_payload) != len(payload):
+
+        logger.info(
+            f"COUNT {len(old_payload)} "
+            f"-> {len(payload)}"
+        )
+
+    for index in range(
+        max(len(old_payload), len(payload))
     ):
+
+        old = (
+            old_payload[index]
+            if index < len(old_payload)
+            else None
+        )
+
+        new = (
+            payload[index]
+            if index < len(payload)
+            else None
+        )
 
         if old != new:
 
             logger.info(
-                f"REG[{index}] "
-                f"{old} -> {new}"
+                f"REG[{index}] {old} -> {new}"
             )
 
-    last_data[addr] = payload
+    last_data[key] = payload
+
+
+# ==================================================
+# FUNCTION 03 REQUEST TRACKING
+# ==================================================
+
+def cleanup_requests():
+
+    now = time.monotonic()
+
+    while pending_requests:
+
+        request = pending_requests[0]
+
+        if now - request["time"] <= REQUEST_TIMEOUT:
+            break
+
+        expired = pending_requests.popleft()
+
+        logger.debug(
+            f"Expired request ADDR={expired['addr']}"
+        )
+
+
+def register_read_request(addr, count):
+
+    cleanup_requests()
+
+    if len(pending_requests) >= MAX_PENDING:
+
+        pending_requests.popleft()
+
+    pending_requests.append({
+        "addr": addr,
+        "count": count,
+        "time": time.monotonic()
+    })
+
+    logger.info(
+        f"READ REQUEST ADDR={addr} COUNT={count}"
+    )
+
+
+# ==================================================
+# FUNCTION 03 RESPONSE
+# ==================================================
+
+def process_read_response(packet):
+
+    byte_count = packet[2]
+
+    if byte_count == 0 or byte_count % 2:
+        return
+
+    count = byte_count // 2
+
+    payload = struct.unpack(
+        f">{count}h",
+        packet[3:-2]
+    )
+
+    cleanup_requests()
+
+    if not pending_requests:
+
+        logger.warning(
+            f"READ RESPONSE without request "
+            f"COUNT={count}"
+        )
+
+        return
+
+    # Ищем самый ранний запрос с тем же
+    # количеством регистров
+
+    match_index = None
+
+    for index, request in enumerate(pending_requests):
+
+        if request["count"] == count:
+
+            match_index = index
+            break
+
+    if match_index is None:
+
+        logger.warning(
+            f"READ RESPONSE unmatched COUNT={count}"
+        )
+
+        return
+
+    request = pending_requests[match_index]
+
+    del pending_requests[match_index]
+
+    addr = request["addr"]
+
+    logger.info(
+        f"READ RESPONSE ADDR={addr} COUNT={count}"
+    )
+
+    process_register(
+        3,
+        addr,
+        payload
+    )
 
 
 # ==================================================
@@ -352,34 +483,45 @@ def decode_buffer(buf):
 
     while True:
 
-        if len(buf) < 8:
+        cleanup_requests()
+
+        if len(buf) < 5:
             return buf
+
+        # Ищем начало кадра F0
 
         pos = buf.find(0xF0)
 
         if pos < 0:
-
-            if len(buf) > 8:
-                return buf[-8:]
-
-            return buf
+            return bytearray()
 
         if pos > 0:
-            buf = buf[pos:]
+            del buf[:pos]
 
-        if len(buf) < 8:
+        if len(buf) < 5:
             return buf
 
         func = buf[1]
 
         # ------------------------------------------
         # FUNCTION 16
-        # WRITE MULTIPLE REGISTERS
         # ------------------------------------------
 
         if func == 16:
 
+            if len(buf) < 7:
+                return buf
+
             byte_count = buf[6]
+
+            if (
+                byte_count == 0
+                or byte_count > 250
+                or byte_count % 2
+            ):
+
+                del buf[0]
+                continue
 
             packet_size = byte_count + 9
 
@@ -390,16 +532,14 @@ def decode_buffer(buf):
                 buf[:packet_size]
             )
 
-            if verify_modbus_crc(packet):
+            if verify_crc(packet):
 
                 addr = struct.unpack(
                     ">H",
                     packet[2:4]
                 )[0]
 
-                count = (
-                    packet_size - 9
-                ) // 2
+                count = byte_count // 2
 
                 payload = struct.unpack(
                     f">{count}h",
@@ -407,51 +547,122 @@ def decode_buffer(buf):
                 )
 
                 process_register(
+                    10,
                     addr,
                     payload
                 )
 
-                buf = buf[packet_size:]
-
+                del buf[:packet_size]
                 continue
 
-            buf = buf[1:]
+            # Короткое подтверждение функции 16
+            if len(buf) >= 8:
 
+                short_packet = bytes(buf[:8])
+
+                if verify_crc(short_packet):
+
+                    del buf[:8]
+                    continue
+
+            del buf[0]
             continue
 
         # ------------------------------------------
         # FUNCTION 03
-        # READ REQUEST
         # ------------------------------------------
 
         elif func == 3:
 
-            packet = bytes(
-                buf[:8]
-            )
+            # Проверяем короткий запрос из 8 байт
 
-            if verify_modbus_crc(packet):
+            if len(buf) >= 8:
 
-                addr = struct.unpack(
-                    ">H",
-                    packet[2:4]
-                )[0]
+                request_packet = bytes(buf[:8])
 
-                # Запросы чтения не публикуем
+                if verify_crc(request_packet):
 
-                buf = buf[8:]
+                    addr, count = struct.unpack(
+                        ">HH",
+                        request_packet[2:6]
+                    )
 
+                    if 1 <= count <= 125:
+
+                        register_read_request(
+                            addr,
+                            count
+                        )
+
+                        del buf[:8]
+                        continue
+
+            # Проверяем ответ функции 03
+
+            byte_count = buf[2]
+
+            if (
+                byte_count == 0
+                or byte_count > 250
+                or byte_count % 2
+            ):
+
+                del buf[0]
                 continue
 
-            buf = buf[1:]
+            packet_size = byte_count + 5
 
+            if len(buf) < packet_size:
+                return buf
+
+            packet = bytes(
+                buf[:packet_size]
+            )
+
+            if verify_crc(packet):
+
+                process_read_response(
+                    packet
+                )
+
+                del buf[:packet_size]
+                continue
+
+            del buf[0]
+            continue
+
+        # ------------------------------------------
+        # MODBUS EXCEPTION 83
+        # ------------------------------------------
+
+        elif func == 0x83:
+
+            if len(buf) < 5:
+                return buf
+
+            packet = bytes(buf[:5])
+
+            if verify_crc(packet):
+
+                logger.warning(
+                    f"MODBUS EXCEPTION 03: "
+                    f"code={packet[2]}"
+                )
+
+                if pending_requests:
+                    pending_requests.popleft()
+
+                del buf[:5]
+                continue
+
+            del buf[0]
             continue
 
         # ------------------------------------------
         # UNKNOWN FUNCTION
         # ------------------------------------------
 
-        buf = buf[1:]
+        del buf[0]
 
 
 # ==================================================
@@ -530,6 +741,15 @@ def main():
                     buffer
                 )
 
+                if len(buffer) > MAX_BUFFER:
+
+                    logger.warning(
+                        "Serial buffer overflow: reset"
+                    )
+
+                    buffer.clear()
+                    pending_requests.clear()
+
             time.sleep(READ_DELAY)
 
         except serial.SerialException as e:
@@ -544,6 +764,7 @@ def main():
                 pass
 
             buffer.clear()
+            pending_requests.clear()
 
             ser = open_serial()
 
