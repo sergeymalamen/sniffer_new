@@ -274,4 +274,308 @@ def publish_register(addr, payload):
 
     try:
 
-        result = mqtt_
+        result = mqtt_client.publish(
+            topic,
+            payload_json,
+            qos=1,
+            retain=True
+        )
+
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+
+            logger.error(
+                f"MQTT publish error: "
+                f"topic={topic} "
+                f"rc={result.rc}"
+            )
+
+    except Exception as e:
+
+        logger.error(
+            f"MQTT publish exception: {e}"
+        )
+
+
+# ==================================================
+# REGISTER PROCESSING
+# ==================================================
+
+def process_register(addr, payload):
+
+    # Публикуем каждый полученный регистр
+
+    publish_register(
+        addr,
+        payload
+    )
+
+    # Логируем только новые или изменившиеся данные
+
+    if addr not in last_data:
+
+        last_data[addr] = payload
+
+        logger.info(
+            f"NEW ADDR {addr}: {payload}"
+        )
+
+        return
+
+    old_payload = last_data[addr]
+
+    if old_payload == payload:
+        return
+
+    logger.info(
+        f"CHANGED ADDR {addr}"
+    )
+
+    for index, (old, new) in enumerate(
+        zip(old_payload, payload)
+    ):
+
+        if old != new:
+
+            logger.info(
+                f"REG[{index}] "
+                f"{old} -> {new}"
+            )
+
+    last_data[addr] = payload
+
+
+# ==================================================
+# MODBUS DECODER
+# ==================================================
+
+def decode_buffer(buf):
+
+    while True:
+
+        if len(buf) < 8:
+            return buf
+
+        pos = buf.find(0xF0)
+
+        if pos < 0:
+
+            if len(buf) > 8:
+                return buf[-8:]
+
+            return buf
+
+        if pos > 0:
+            buf = buf[pos:]
+
+        if len(buf) < 8:
+            return buf
+
+        func = buf[1]
+
+        # ------------------------------------------
+        # FUNCTION 16
+        # WRITE MULTIPLE REGISTERS
+        # ------------------------------------------
+
+        if func == 16:
+
+            byte_count = buf[6]
+
+            packet_size = byte_count + 9
+
+            if len(buf) < packet_size:
+                return buf
+
+            packet = bytes(
+                buf[:packet_size]
+            )
+
+            if verify_modbus_crc(packet):
+
+                addr = struct.unpack(
+                    ">H",
+                    packet[2:4]
+                )[0]
+
+                count = (
+                    packet_size - 9
+                ) // 2
+
+                payload = struct.unpack(
+                    f">{count}h",
+                    packet[7:-2]
+                )
+
+                process_register(
+                    addr,
+                    payload
+                )
+
+                buf = buf[packet_size:]
+
+                continue
+
+            buf = buf[1:]
+
+            continue
+
+        # ------------------------------------------
+        # FUNCTION 03
+        # READ REQUEST
+        # ------------------------------------------
+
+        elif func == 3:
+
+            packet = bytes(
+                buf[:8]
+            )
+
+            if verify_modbus_crc(packet):
+
+                addr = struct.unpack(
+                    ">H",
+                    packet[2:4]
+                )[0]
+
+                # Запросы чтения не публикуем
+
+                buf = buf[8:]
+
+                continue
+
+            buf = buf[1:]
+
+            continue
+
+        # ------------------------------------------
+        # UNKNOWN FUNCTION
+        # ------------------------------------------
+
+        buf = buf[1:]
+
+
+# ==================================================
+# SERIAL CONNECTION
+# ==================================================
+
+def open_serial():
+
+    while True:
+
+        try:
+
+            ser = serial.Serial(
+                port=SERIAL_PORT,
+                baudrate=BAUDRATE,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=0
+            )
+
+            logger.info(
+                f"Serial port opened: {SERIAL_PORT}"
+            )
+
+            ser.reset_input_buffer()
+
+            return ser
+
+        except Exception as e:
+
+            logger.error(
+                f"Serial connection error: {e}"
+            )
+
+            time.sleep(5)
+
+
+# ==================================================
+# MAIN
+# ==================================================
+
+def main():
+
+    global buffer
+
+    logger.info(
+        f"GHP-MM08 MQTT Bridge v{VERSION}"
+    )
+
+    setup_mqtt()
+
+    ser = open_serial()
+
+    logger.info(
+        "Ожидание данных GHP-MM08..."
+    )
+
+    while True:
+
+        try:
+
+            data = ser.read(1)
+
+            if ser.in_waiting:
+
+                data += ser.read(
+                    ser.in_waiting
+                )
+
+            if data:
+
+                buffer.extend(data)
+
+                buffer = decode_buffer(
+                    buffer
+                )
+
+            time.sleep(READ_DELAY)
+
+        except serial.SerialException as e:
+
+            logger.error(
+                f"Serial error: {e}"
+            )
+
+            try:
+                ser.close()
+            except Exception:
+                pass
+
+            buffer.clear()
+
+            ser = open_serial()
+
+        except Exception as e:
+
+            logger.exception(
+                f"Ошибка основного цикла: {e}"
+            )
+
+            time.sleep(1)
+
+
+# ==================================================
+# START
+# ==================================================
+
+if __name__ == "__main__":
+
+    try:
+
+        main()
+
+    except KeyboardInterrupt:
+
+        logger.info(
+            "Остановка GHP-MM08"
+        )
+
+    finally:
+
+        if mqtt_client is not None:
+
+            mqtt_client.loop_stop()
+
+            mqtt_client.disconnect()
