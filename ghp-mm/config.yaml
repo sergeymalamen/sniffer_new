@@ -1,7 +1,7 @@
 name: GHP MM-08 Development
 version: "2.5.0"
 slug: ghp-mm-dev
-description: GHP MM-08 Modbus to MQTT bridge
+description: GHP MM-08 Modbus to MQTT development
 
 startup: services
 boot: auto
