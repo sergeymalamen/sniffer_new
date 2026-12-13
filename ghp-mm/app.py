@@ -6,7 +6,7 @@ import struct
 import threading
 import time
 
-from collections import deque
+from collections import deque, defaultdict
 
 import serial
 import paho.mqtt.client as mqtt
@@ -16,7 +16,7 @@ import paho.mqtt.client as mqtt
 # CONFIGURATION
 # ==================================================
 
-VERSION = "2.5.4"
+VERSION = "2.5.5"
 
 CONFIG_FILE = "/data/options.json"
 
@@ -41,9 +41,16 @@ MAX_PENDING = 32
 MAX_BUFFER = 8192
 
 STATS_INTERVAL = 60.0
-MAX_HEX_LOG = 128
 
 DEVICE_ADDRESSES = (0xF0, 0xFB, 0xE0)
+
+# Correlation settings
+
+CORRELATION_WINDOW = 2.0
+MIN_MATCHES = 5
+
+MAX_EVENTS = 100
+MAX_PAIRS = 500
 
 HISTORY_SIZE = 10
 
@@ -65,6 +72,7 @@ logger = logging.getLogger("GHP-MM08")
 # ==================================================
 
 try:
+
     with open(CONFIG_FILE, "r") as f:
         options = json.load(f)
 
@@ -87,6 +95,7 @@ try:
     logger.info("Настройки MQTT загружены")
 
 except Exception as e:
+
     logger.warning(
         f"Ошибка загрузки настроек: {e}"
     )
@@ -104,12 +113,25 @@ frame_history = deque(maxlen=HISTORY_SIZE)
 last_data = {}
 request_stats = {}
 
-# Новые словари анализа FB и E0
 fb_registers = {}
 e0_registers = {}
 
+# Correlation data
+
+change_events = {
+    0xFB: deque(maxlen=MAX_EVENTS),
+    0xE0: deque(maxlen=MAX_EVENTS)
+}
+
+register_changes = defaultdict(int)
+
+correlation_stats = {}
+
+correlation_candidates = set()
+
 mqtt_client = None
 mqtt_connected = False
+
 mqtt_lock = threading.Lock()
 
 start_time = time.monotonic()
@@ -143,11 +165,12 @@ device_stats = {
 # HELPERS
 # ==================================================
 
-def hex_preview(data):
+def hex_preview(data, limit=128):
+
     raw = bytes(data)
 
-    if len(raw) > MAX_HEX_LOG:
-        return raw[:MAX_HEX_LOG].hex(" ") + " ..."
+    if len(raw) > limit:
+        return raw[:limit].hex(" ") + " ..."
 
     return raw.hex(" ")
 
@@ -155,6 +178,7 @@ def hex_preview(data):
 def ensure_stats(addr, count):
 
     if addr not in request_stats:
+
         request_stats[addr] = {
             "requests": 0,
             "responses": 0,
@@ -203,16 +227,14 @@ def log_frame_history():
 
     now = time.monotonic()
 
-    logger.warning(
-        "LAST VALID FRAMES:"
-    )
+    logger.warning("LAST VALID FRAMES:")
 
     for frame in frame_history:
 
         age = now - frame["time"]
 
         logger.warning(
-            f"  AGE={age:.2f}s "
+            f"AGE={age:.2f}s "
             f"SLAVE={frame['slave']:02X} "
             f"TYPE={frame['kind']} "
             f"RAW={hex_preview(frame['raw'])}"
@@ -230,6 +252,7 @@ def on_connect(
     reason_code,
     properties
 ):
+
     global mqtt_connected
 
     if reason_code == 0:
@@ -243,6 +266,7 @@ def on_connect(
         )
 
         for key, payload in cached:
+
             function, addr = key
 
             publish_register(
@@ -268,6 +292,7 @@ def on_disconnect(
     reason_code,
     properties
 ):
+
     global mqtt_connected
 
     with mqtt_lock:
@@ -283,6 +308,7 @@ def on_disconnect(
 # ==================================================
 
 def setup_mqtt():
+
     global mqtt_client
 
     logger.info(
@@ -299,6 +325,7 @@ def setup_mqtt():
     mqtt_client.on_disconnect = on_disconnect
 
     if MQTT_USER:
+
         mqtt_client.username_pw_set(
             username=MQTT_USER,
             password=MQTT_PASSWORD
@@ -335,9 +362,11 @@ def modbus_crc16(data):
     crc = 0xFFFF
 
     for byte in data:
+
         crc ^= byte
 
         for _ in range(8):
+
             if crc & 1:
                 crc = (crc >> 1) ^ 0xA001
             else:
@@ -352,7 +381,8 @@ def verify_crc(data):
         return False
 
     received = struct.unpack(
-        "<H", data[-2:]
+        "<H",
+        data[-2:]
     )[0]
 
     calculated = modbus_crc16(
@@ -384,6 +414,7 @@ def publish_register(function, addr, payload):
     )
 
     try:
+
         result = mqtt_client.publish(
             topic,
             payload_json,
@@ -424,7 +455,9 @@ def process_register(function, addr, payload):
     )
 
     with mqtt_lock:
+
         old_payload = last_data.get(key)
+
         last_data[key] = payload
 
     if old_payload is None:
@@ -433,6 +466,7 @@ def process_register(function, addr, payload):
             f"NEW FUNC={function} "
             f"ADDR={addr} DATA={payload}"
         )
+
         return
 
     if old_payload == payload:
@@ -459,9 +493,176 @@ def process_register(function, addr, payload):
         )
 
         if old != new:
+
             logger.info(
                 f"REG[{index}] {old} -> {new}"
             )
+
+
+# ==================================================
+# CORRELATION ENGINE
+# ==================================================
+
+def register_key(slave, addr, index):
+
+    return (
+        slave,
+        addr,
+        index
+    )
+
+
+def pair_key(first, second):
+
+    if first["slave"] == 0xFB:
+
+        fb = first
+        e0 = second
+
+    else:
+
+        fb = second
+        e0 = first
+
+    return (
+        fb["addr"],
+        fb["index"],
+        e0["addr"],
+        e0["index"]
+    )
+
+
+def cleanup_change_events(now):
+
+    # Keep only events within the correlation window.
+    # Each event can be used for one match per counterpart.
+
+    for events in change_events.values():
+
+        while events:
+
+            if now - events[0]["time"] <= CORRELATION_WINDOW:
+                break
+
+            events.popleft()
+
+
+def record_change(slave, addr, index, old, new):
+
+    now = time.monotonic()
+
+    key = register_key(
+        slave,
+        addr,
+        index
+    )
+
+    register_changes[key] += 1
+
+    event = {
+        "slave": slave,
+        "addr": addr,
+        "index": index,
+        "old": old,
+        "new": new,
+        "time": now,
+        "matched_pairs": set()
+    }
+
+    cleanup_change_events(now)
+
+    other_slave = (
+        0xE0 if slave == 0xFB else 0xFB
+    )
+
+    for other in change_events[other_slave]:
+
+        if (
+            event["old"] != other["old"]
+            or event["new"] != other["new"]
+        ):
+            continue
+
+        delay = abs(
+            event["time"] - other["time"]
+        )
+
+        if delay > CORRELATION_WINDOW:
+            continue
+
+        key_pair = pair_key(
+            event,
+            other
+        )
+
+        # Prevent counting the same pair twice
+        # for a single event.
+
+        if key_pair in other["matched_pairs"]:
+            continue
+
+        if key_pair in event["matched_pairs"]:
+            continue
+
+        if (
+            key_pair not in correlation_stats
+            and len(correlation_stats) >= MAX_PAIRS
+        ):
+            continue
+
+        event["matched_pairs"].add(key_pair)
+        other["matched_pairs"].add(key_pair)
+
+        if key_pair not in correlation_stats:
+
+            correlation_stats[key_pair] = {
+                "matches": 0,
+                "total_delay": 0.0,
+                "min_delay": delay,
+                "max_delay": delay,
+                "last_match": now
+            }
+
+        stats = correlation_stats[key_pair]
+
+        stats["matches"] += 1
+        stats["total_delay"] += delay
+
+        stats["min_delay"] = min(
+            stats["min_delay"],
+            delay
+        )
+
+        stats["max_delay"] = max(
+            stats["max_delay"],
+            delay
+        )
+
+        stats["last_match"] = now
+
+        if (
+            stats["matches"] >= MIN_MATCHES
+            and key_pair not in correlation_candidates
+        ):
+
+            correlation_candidates.add(key_pair)
+
+            fb_addr, fb_index, e0_addr, e0_index = key_pair
+
+            logger.info("=" * 60)
+            logger.info("CORRELATION CANDIDATE")
+            logger.info(
+                f"FB ADDR={fb_addr} REG[{fb_index}]"
+            )
+            logger.info(
+                f"E0 ADDR={e0_addr} REG[{e0_index}]"
+            )
+            logger.info(
+                f"MATCHES={stats['matches']}"
+            )
+            logger.info("=" * 60)
+
+    change_events[slave].append(event)
 
 
 # ==================================================
@@ -471,10 +672,12 @@ def process_register(function, addr, payload):
 def analyze_register_block(slave, addr, payload):
 
     if slave == 0xFB:
+
         blocks = fb_registers
         name = "FB"
 
     elif slave == 0xE0:
+
         blocks = e0_registers
         name = "E0"
 
@@ -482,6 +685,7 @@ def analyze_register_block(slave, addr, payload):
         return
 
     key = (addr, len(payload))
+
     now = time.monotonic()
 
     if key not in blocks:
@@ -496,13 +700,13 @@ def analyze_register_block(slave, addr, payload):
         logger.info(
             f"NEW {name} BLOCK "
             f"ADDR={addr} "
-            f"COUNT={len(payload)} "
-            f"DATA={payload}"
+            f"COUNT={len(payload)}"
         )
 
         return
 
     block = blocks[key]
+
     block["frames"] += 1
 
     old_payload = block["data"]
@@ -514,10 +718,9 @@ def analyze_register_block(slave, addr, payload):
     block["last_change"] = now
     block["data"] = payload
 
-    logger.info(
+    logger.debug(
         f"{name} BLOCK CHANGED "
-        f"ADDR={addr} "
-        f"COUNT={len(payload)}"
+        f"ADDR={addr}"
     )
 
     for index, (old, new) in enumerate(
@@ -526,9 +729,12 @@ def analyze_register_block(slave, addr, payload):
 
         if old != new:
 
-            logger.info(
-                f"  REG[{index}] "
-                f"{old} -> {new}"
+            record_change(
+                slave,
+                addr,
+                index,
+                old,
+                new
             )
 
 
@@ -547,13 +753,6 @@ def expire_request(request, reason):
 
     serial_stats["expired_requests"] += 1
 
-    logger.debug(
-        f"REQUEST REMOVED "
-        f"ADDR={addr} "
-        f"COUNT={count} "
-        f"REASON={reason}"
-    )
-
 
 def cleanup_requests():
 
@@ -563,9 +762,7 @@ def cleanup_requests():
 
         request = pending_requests[0]
 
-        age = now - request["time"]
-
-        if age <= REQUEST_TIMEOUT:
+        if now - request["time"] <= REQUEST_TIMEOUT:
             break
 
         expired = pending_requests.popleft()
@@ -630,6 +827,7 @@ def process_read_response(packet):
             request["slave"] == slave
             and request["count"] == count
         ):
+
             match_index = index
             break
 
@@ -640,13 +838,11 @@ def process_read_response(packet):
         logger.warning(
             f"UNMATCHED RESPONSE "
             f"SLAVE={slave:02X} "
-            f"FUNC=03 COUNT={count} "
-            f"CRC=OK "
+            f"COUNT={count} "
             f"RAW={hex_preview(packet)}"
         )
 
         log_frame_history()
-
         return
 
     request = pending_requests[match_index]
@@ -656,6 +852,7 @@ def process_read_response(packet):
     addr = request["addr"]
 
     stats = ensure_stats(addr, count)
+
     stats["responses"] += 1
 
     if slave == 0xF0:
@@ -674,39 +871,25 @@ def process_read_response(packet):
 def process_exception(packet):
 
     slave = packet[0]
-    code = packet[2]
 
     cleanup_requests()
 
-    match_index = None
-
     for index, request in enumerate(pending_requests):
+
         if request["slave"] == slave:
-            match_index = index
-            break
 
-    if match_index is None:
+            addr = request["addr"]
 
-        logger.warning(
-            f"UNMATCHED EXCEPTION "
-            f"SLAVE={slave:02X} "
-            f"CODE={code}"
-        )
+            stats = ensure_stats(
+                addr,
+                request["count"]
+            )
 
-        return
+            stats["exceptions"] += 1
 
-    request = pending_requests[match_index]
+            del pending_requests[index]
 
-    del pending_requests[match_index]
-
-    addr = request["addr"]
-
-    stats = ensure_stats(
-        addr,
-        request["count"]
-    )
-
-    stats["exceptions"] += 1
+            return
 
 
 # ==================================================
@@ -724,10 +907,6 @@ def identify_frame(buf):
     if slave not in DEVICE_ADDRESSES:
         return "invalid", 1, None
 
-    # ------------------------------------------
-    # FUNCTION 83
-    # ------------------------------------------
-
     if func == 0x83:
 
         if len(buf) < 5:
@@ -737,10 +916,6 @@ def identify_frame(buf):
             return "valid", 5, "exception03"
 
         return "invalid", 1, None
-
-    # ------------------------------------------
-    # FUNCTION 03 / 04
-    # ------------------------------------------
 
     if func in (0x03, 0x04):
 
@@ -794,10 +969,6 @@ def identify_frame(buf):
 
         return "invalid", 1, None
 
-    # ------------------------------------------
-    # FUNCTION 16
-    # ------------------------------------------
-
     if func == 0x10:
 
         if len(buf) < 7:
@@ -817,9 +988,7 @@ def identify_frame(buf):
         ):
             return "invalid", 1, None
 
-        packet_size = byte_count + 9
-
-        if len(buf) < packet_size:
+        packet_size = byte_count +  packet_size:
             return "wait", 0, None
 
         if verify_crc(bytes(buf[:packet_size])):
@@ -884,10 +1053,6 @@ def decode_buffer(buf):
 
         slave = packet[0]
 
-        # ------------------------------------------
-        # FUNCTION 16 DATA
-        # ------------------------------------------
-
         if kind == "write16":
 
             addr = struct.unpack(
@@ -918,10 +1083,6 @@ def decode_buffer(buf):
                     payload
                 )
 
-        # ------------------------------------------
-        # FUNCTION 03 REQUEST
-        # ------------------------------------------
-
         elif kind == "request03":
 
             addr, count = struct.unpack(
@@ -937,19 +1098,11 @@ def decode_buffer(buf):
                     count
                 )
 
-        # ------------------------------------------
-        # FUNCTION 03 RESPONSE
-        # ------------------------------------------
-
         elif kind == "response03":
 
             if slave == 0xF0:
 
                 process_read_response(packet)
-
-        # ------------------------------------------
-        # FUNCTION 03 EXCEPTION
-        # ------------------------------------------
 
         elif kind == "exception03":
 
@@ -957,57 +1110,62 @@ def decode_buffer(buf):
 
                 process_exception(packet)
 
-        # ------------------------------------------
-        # OTHER FRAMES
-        # ------------------------------------------
-
-        else:
-
-            logger.debug(
-                f"FRAME "
-                f"SLAVE={slave:02X} "
-                f"TYPE={kind} "
-                f"LEN={packet_size}"
-            )
-
         remember_frame(packet, kind)
 
         del buf[:packet_size]
 
 
 # ==================================================
-# DIAGNOSTIC STATISTICS
+# STATISTICS
 # ==================================================
 
-def print_block_statistics(name, blocks):
+def print_correlation_statistics():
 
-    logger.info(
-        f"{name} REGISTER BLOCKS"
-    )
+    logger.info("CORRELATION STATISTICS")
 
-    if not blocks:
+    if not correlation_stats:
 
-        logger.info(
-            "  No blocks detected"
-        )
-
+        logger.info("No correlations detected")
         return
 
-    now = time.monotonic()
+    ranked = sorted(
+        correlation_stats.items(),
+        key=lambda item: item[1]["matches"],
+        reverse=True
+    )
 
-    for key in sorted(blocks):
+    for key, stats in ranked[:20]:
 
-        addr, count = key
-        block = blocks[key]
+        fb_addr, fb_index, e0_addr, e0_index = key
 
-        age = now - block["last_change"]
+        matches = stats["matches"]
+
+        avg_delay = (
+            stats["total_delay"] / matches
+        )
+
+        fb_changes = register_changes[
+            (0xFB, fb_addr, fb_index)
+        ]
+
+        e0_changes = register_changes[
+            (0xE0, e0_addr, e0_index)
+        ]
+
+        status = (
+            "CANDIDATE"
+            if matches >= MIN_MATCHES
+            else "OBSERVING"
+        )
 
         logger.info(
-            f"ADDR={addr} "
-            f"COUNT={count} "
-            f"FRAMES={block['frames']} "
-            f"CHANGES={block['changes']} "
-            f"LAST_CHANGE={age:.0f}s ago"
+            f"FB={fb_addr}/{fb_index} "
+            f"E0={e0_addr}/{e0_index} "
+            f"MATCHES={matches} "
+            f"FB_CHANGES={fb_changes} "
+            f"E0_CHANGES={e0_changes} "
+            f"AVG_DELAY={avg_delay:.3f}s "
+            f"STATUS={status}"
         )
 
 
@@ -1028,11 +1186,9 @@ def print_statistics():
         connected = mqtt_connected
 
     logger.info("=" * 60)
-
     logger.info(
         f"GHP-MM08 DIAGNOSTICS v{VERSION}"
     )
-
     logger.info("=" * 60)
 
     logger.info(
@@ -1067,27 +1223,6 @@ def print_statistics():
             f"BYTES={stats['bytes']}"
         )
 
-        for function, count in sorted(
-            stats["functions"].items()
-        ):
-
-            logger.info(
-                f"  FUNC={function:02X} "
-                f"COUNT={count}"
-            )
-
-    # Новая статистика FB/E0
-
-    print_block_statistics(
-        "FB",
-        fb_registers
-    )
-
-    print_block_statistics(
-        "E0",
-        e0_registers
-    )
-
     logger.info("MODBUS FUNCTION 03")
 
     for addr in sorted(request_stats):
@@ -1099,28 +1234,15 @@ def print_statistics():
             f"REQUESTS={stats['requests']} "
             f"RESPONSES={stats['responses']} "
             f"EXCEPTIONS={stats['exceptions']} "
-            f"TIMEOUTS={stats['timeouts']} "
-            f"COUNT={stats['count']}"
+            f"TIMEOUTS={stats['timeouts']}"
         )
 
     logger.info(
-        "UNMATCHED_RESPONSES="
+        f"UNMATCHED_RESPONSES="
         f"{serial_stats['unmatched_responses']}"
     )
 
-    logger.info(
-        "EXPIRED_REQUESTS="
-        f"{serial_stats['expired_requests']}"
-    )
-
-    logger.info(
-        "QUEUE_OVERFLOWS="
-        f"{serial_stats['queue_overflows']}"
-    )
-
-    logger.info(
-        f"PENDING_REQUESTS={len(pending_requests)}"
-    )
+    print_correlation_statistics()
 
     logger.info("MQTT STATISTICS")
 
@@ -1129,7 +1251,7 @@ def print_statistics():
     )
 
     logger.info(
-        "PUBLISH_ERRORS="
+        f"PUBLISH_ERRORS="
         f"{serial_stats['mqtt_publish_errors']}"
     )
 
@@ -1217,15 +1339,7 @@ def main():
                     )
 
                     buffer.clear()
-
-                    while pending_requests:
-
-                        request = pending_requests.popleft()
-
-                        expire_request(
-                            request,
-                            "buffer_overflow"
-                        )
+                    pending_requests.clear()
 
             cleanup_requests()
 
@@ -1247,15 +1361,7 @@ def main():
                 pass
 
             buffer.clear()
-
-            while pending_requests:
-
-                request = pending_requests.popleft()
-
-                expire_request(
-                    request,
-                    "serial_error"
-                )
+            pending_requests.clear()
 
             ser = open_serial()
 
@@ -1289,5 +1395,4 @@ if __name__ == "__main__":
         if mqtt_client is not None:
 
             mqtt_client.loop_stop()
-
             mqtt_client.disconnect()
