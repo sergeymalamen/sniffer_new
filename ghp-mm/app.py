@@ -826,7 +826,8 @@ def identify_frame(buf):
 # MODBUS DECODER
 # ==================================================
 
-def decodeTrue:
+def decode_buffer(buf):
+    while True:
         cleanup_requests()
 
         if len(buf) < 2:
