@@ -988,15 +988,15 @@ def identify_frame(buf):
         ):
             return "invalid", 1, None
 
-        packet_size = byte_count +  packet_size:
+        packet_size = byte_count + 9
+
+        if len(buf) < packet_size:
             return "wait", 0, None
 
         if verify_crc(bytes(buf[:packet_size])):
             return "valid", packet_size, "write16"
 
         return "invalid", 1, None
-
-    return "invalid", 1, None
 
 
 # ==================================================
