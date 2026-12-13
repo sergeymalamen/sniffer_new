@@ -1,5 +1,5 @@
 name: GHP MM-08 Development
-version: "2.5.3"
+version: "2.5.4"
 slug: ghp-mm-dev
 description: GHP MM-08 Modbus to MQTT development
 
