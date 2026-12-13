@@ -5,6 +5,8 @@ import struct
 import time
 import json
 import logging
+import threading
+
 from collections import deque
 
 import paho.mqtt.client as mqtt
@@ -14,7 +16,7 @@ import paho.mqtt.client as mqtt
 # CONFIGURATION
 # ==================================================
 
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 
 CONFIG_FILE = "/data/options.json"
 
@@ -34,14 +36,13 @@ MQTT_PREFIX = "GHP"
 
 READ_DELAY = 0.05
 
-# Время хранения запроса без ответа
 REQUEST_TIMEOUT = 10
 
-# Максимальное количество запросов в очереди
 MAX_PENDING = 32
 
-# Ограничение размера входного буфера
 MAX_BUFFER = 8192
+
+STATS_INTERVAL = 60
 
 
 # ==================================================
@@ -66,22 +67,30 @@ try:
         options = json.load(f)
 
     MQTT_HOST = options.get(
-        "mqtt_host", MQTT_HOST
+        "mqtt_host",
+        MQTT_HOST
     )
 
     MQTT_PORT = int(
-        options.get("mqtt_port", MQTT_PORT)
+        options.get(
+            "mqtt_port",
+            MQTT_PORT
+        )
     )
 
     MQTT_USER = options.get(
-        "mqtt_user", MQTT_USER
+        "mqtt_user",
+        MQTT_USER
     )
 
     MQTT_PASSWORD = options.get(
-        "mqtt_password", MQTT_PASSWORD
+        "mqtt_password",
+        MQTT_PASSWORD
     )
 
-    logger.info("Настройки MQTT загружены")
+    logger.info(
+        "Настройки MQTT загружены"
+    )
 
 except Exception as e:
 
@@ -96,15 +105,21 @@ except Exception as e:
 
 buffer = bytearray()
 
-# Последние значения регистров
 last_data = {}
 
-# Очередь запросов функции 03
 pending_requests = deque()
+
+request_stats = {}
+
+unmatched_responses = 0
 
 mqtt_connected = False
 
 mqtt_client = None
+
+mqtt_lock = threading.Lock()
+
+last_stats_time = time.monotonic()
 
 
 # ==================================================
@@ -123,14 +138,20 @@ def on_connect(
 
     if reason_code == 0:
 
-        mqtt_connected = True
+        with mqtt_lock:
+            mqtt_connected = True
 
         logger.info(
             "MQTT: подключение установлено"
         )
 
-        # Восстанавливаем последние значения
-        for key, payload in list(last_data.items()):
+        # Восстановление последних данных
+        # после переподключения
+
+        with mqtt_lock:
+            cached = list(last_data.items())
+
+        for key, payload in cached:
 
             function, addr = key
 
@@ -142,7 +163,8 @@ def on_connect(
 
     else:
 
-        mqtt_connected = False
+        with mqtt_lock:
+            mqtt_connected = False
 
         logger.error(
             f"MQTT: ошибка подключения {reason_code}"
@@ -159,7 +181,8 @@ def on_disconnect(
 
     global mqtt_connected
 
-    mqtt_connected = False
+    with mqtt_lock:
+        mqtt_connected = False
 
     logger.warning(
         f"MQTT: соединение потеряно ({reason_code})"
@@ -190,8 +213,8 @@ def setup_mqtt():
     if MQTT_USER:
 
         mqtt_client.username_pw_set(
-            MQTT_USER,
-            MQTT_PASSWORD
+            username=MQTT_USER,
+            password=MQTT_PASSWORD
         )
 
         logger.info(
@@ -265,7 +288,10 @@ def verify_crc(data):
 
 def publish_register(function, addr, payload):
 
-    if not mqtt_connected:
+    with mqtt_lock:
+        connected = mqtt_connected
+
+    if not connected:
         return
 
     topic = (
@@ -308,16 +334,19 @@ def process_register(function, addr, payload):
 
     key = (function, addr)
 
-    # Публикуем каждый полученный пакет
+    # Публикация каждого полученного пакета
+
     publish_register(
         function,
         addr,
         payload
     )
 
-    if key not in last_data:
-
+    with mqtt_lock:
+        old_payload = last_data.get(key)
         last_data[key] = payload
+
+    if old_payload is None:
 
         logger.info(
             f"NEW FUNC={function} "
@@ -326,8 +355,6 @@ def process_register(function, addr, payload):
         )
 
         return
-
-    old_payload = last_data[key]
 
     if old_payload == payload:
         return
@@ -365,11 +392,81 @@ def process_register(function, addr, payload):
                 f"REG[{index}] {old} -> {new}"
             )
 
-    last_data[key] = payload
+
+# ==================================================
+# STATISTICS
+# ==================================================
+
+def ensure_stats(addr, count):
+
+    if addr not in request_stats:
+
+        request_stats[addr] = {
+            "requests": 0,
+            "responses": 0,
+            "exceptions": 0,
+            "timeouts": 0,
+            "count": count
+        }
+
+        logger.info(
+            f"NEW MODBUS ADDRESS: {addr}"
+        )
+
+    return request_stats[addr]
+
+
+def print_statistics():
+
+    global last_stats_time
+
+    now = time.monotonic()
+
+    if now - last_stats_time < STATS_INTERVAL:
+        return
+
+    last_stats_time = now
+
+    logger.info("=" * 60)
+    logger.info("MODBUS FUNCTION 03 STATISTICS")
+    logger.info("=" * 60)
+
+    logger.info(
+        f"UPTIME: {int(now - start_time)} seconds"
+    )
+
+    if not request_stats:
+
+        logger.info(
+            "Пока нет запросов функции 03"
+        )
+
+    for addr in sorted(request_stats):
+
+        stats = request_stats[addr]
+
+        logger.info(
+            f"ADDR={addr} "
+            f"REQUESTS={stats['requests']} "
+            f"RESPONSES={stats['responses']} "
+            f"EXCEPTIONS={stats['exceptions']} "
+            f"TIMEOUTS={stats['timeouts']} "
+            f"COUNT={stats['count']}"
+        )
+
+    logger.info(
+        f"UNMATCHED RESPONSES={unmatched_responses}"
+    )
+
+    logger.info(
+        f"PENDING REQUESTS={len(pending_requests)}"
+    )
+
+    logger.info("=" * 60)
 
 
 # ==================================================
-# FUNCTION 03 REQUEST TRACKING
+# REQUEST TRACKING
 # ==================================================
 
 def cleanup_requests():
@@ -385,8 +482,17 @@ def cleanup_requests():
 
         expired = pending_requests.popleft()
 
+        addr = expired["addr"]
+
+        stats = ensure_stats(
+            addr,
+            expired["count"]
+        )
+
+        stats["timeouts"] += 1
+
         logger.debug(
-            f"Expired request ADDR={expired['addr']}"
+            f"REQUEST TIMEOUT ADDR={addr}"
         )
 
 
@@ -396,7 +502,14 @@ def register_read_request(addr, count):
 
     if len(pending_requests) >= MAX_PENDING:
 
-        pending_requests.popleft()
+        expired = pending_requests.popleft()
+
+        stats = ensure_stats(
+            expired["addr"],
+            expired["count"]
+        )
+
+        stats["timeouts"] += 1
 
     pending_requests.append({
         "addr": addr,
@@ -404,9 +517,13 @@ def register_read_request(addr, count):
         "time": time.monotonic()
     })
 
-    logger.info(
-        f"READ REQUEST ADDR={addr} COUNT={count}"
+    stats = ensure_stats(
+        addr,
+        count
     )
+
+    stats["requests"] += 1
+    stats["count"] = count
 
 
 # ==================================================
@@ -414,6 +531,8 @@ def register_read_request(addr, count):
 # ==================================================
 
 def process_read_response(packet):
+
+    global unmatched_responses
 
     byte_count = packet[2]
 
@@ -431,15 +550,14 @@ def process_read_response(packet):
 
     if not pending_requests:
 
+        unmatched_responses += 1
+
         logger.warning(
             f"READ RESPONSE without request "
             f"COUNT={count}"
         )
 
         return
-
-    # Ищем самый ранний запрос с тем же
-    # количеством регистров
 
     match_index = None
 
@@ -451,6 +569,8 @@ def process_read_response(packet):
             break
 
     if match_index is None:
+
+        unmatched_responses += 1
 
         logger.warning(
             f"READ RESPONSE unmatched COUNT={count}"
@@ -464,9 +584,12 @@ def process_read_response(packet):
 
     addr = request["addr"]
 
-    logger.info(
-        f"READ RESPONSE ADDR={addr} COUNT={count}"
+    stats = ensure_stats(
+        addr,
+        count
     )
+
+    stats["responses"] += 1
 
     process_register(
         3,
@@ -487,8 +610,6 @@ def decode_buffer(buf):
 
         if len(buf) < 5:
             return buf
-
-        # Ищем начало кадра F0
 
         pos = buf.find(0xF0)
 
@@ -556,6 +677,7 @@ def decode_buffer(buf):
                 continue
 
             # Короткое подтверждение функции 16
+
             if len(buf) >= 8:
 
                 short_packet = bytes(buf[:8])
@@ -573,8 +695,6 @@ def decode_buffer(buf):
         # ------------------------------------------
 
         elif func == 3:
-
-            # Проверяем короткий запрос из 8 байт
 
             if len(buf) >= 8:
 
@@ -596,8 +716,6 @@ def decode_buffer(buf):
 
                         del buf[:8]
                         continue
-
-            # Проверяем ответ функции 03
 
             byte_count = buf[2]
 
@@ -644,13 +762,23 @@ def decode_buffer(buf):
 
             if verify_crc(packet):
 
+                if pending_requests:
+
+                    request = pending_requests.popleft()
+
+                    addr = request["addr"]
+
+                    stats = ensure_stats(
+                        addr,
+                        request["count"]
+                    )
+
+                    stats["exceptions"] += 1
+
                 logger.warning(
                     f"MODBUS EXCEPTION 03: "
                     f"code={packet[2]}"
                 )
-
-                if pending_requests:
-                    pending_requests.popleft()
 
                 del buf[:5]
                 continue
@@ -705,6 +833,9 @@ def open_serial():
 # MAIN
 # ==================================================
 
+start_time = time.monotonic()
+
+
 def main():
 
     global buffer
@@ -748,7 +879,12 @@ def main():
                     )
 
                     buffer.clear()
+
                     pending_requests.clear()
+
+            cleanup_requests()
+
+            print_statistics()
 
             time.sleep(READ_DELAY)
 
