@@ -16,7 +16,7 @@ import paho.mqtt.client as mqtt
 # CONFIGURATION
 # ==================================================
 
-VERSION = "2.5.2"
+VERSION = "2.5.3"
 
 CONFIG_FILE = "/data/options.json"
 
@@ -43,6 +43,8 @@ MAX_BUFFER = 8192
 STATS_INTERVAL = 60.0
 MAX_HEX_LOG = 128
 
+DEVICE_ADDRESSES = (0xF0, 0xFB, 0xE0)
+
 
 # ==================================================
 # LOGGING
@@ -61,7 +63,6 @@ logger = logging.getLogger("GHP-MM08")
 # ==================================================
 
 try:
-
     with open(CONFIG_FILE, "r") as f:
         options = json.load(f)
 
@@ -84,7 +85,6 @@ try:
     logger.info("Настройки MQTT загружены")
 
 except Exception as e:
-
     logger.warning(
         f"Ошибка загрузки настроек: {e}"
     )
@@ -124,20 +124,25 @@ serial_stats = {
     "mqtt_publish_errors": 0
 }
 
+device_stats = {
+    slave: {
+        "frames": 0,
+        "bytes": 0,
+        "functions": {}
+    }
+    for slave in DEVICE_ADDRESSES
+}
+
 
 # ==================================================
 # HELPERS
 # ==================================================
 
 def hex_preview(data):
-
     raw = bytes(data)
 
     if len(raw) > MAX_HEX_LOG:
-        return (
-            raw[:MAX_HEX_LOG].hex(" ")
-            + " ..."
-        )
+        return raw[:MAX_HEX_LOG].hex(" ") + " ..."
 
     return raw.hex(" ")
 
@@ -145,7 +150,6 @@ def hex_preview(data):
 def ensure_stats(addr, count):
 
     if addr not in request_stats:
-
         request_stats[addr] = {
             "requests": 0,
             "responses": 0,
@@ -161,6 +165,25 @@ def ensure_stats(addr, count):
     return request_stats[addr]
 
 
+def register_frame(packet):
+
+    slave = packet[0]
+    function = packet[1]
+
+    serial_stats["valid_frames"] += 1
+
+    stats = device_stats[slave]
+
+    stats["frames"] += 1
+    stats["bytes"] += len(packet)
+
+    functions = stats["functions"]
+
+    functions[function] = (
+        functions.get(function, 0) + 1
+    )
+
+
 # ==================================================
 # MQTT CALLBACKS
 # ==================================================
@@ -172,7 +195,6 @@ def on_connect(
     reason_code,
     properties
 ):
-
     global mqtt_connected
 
     if reason_code == 0:
@@ -186,7 +208,6 @@ def on_connect(
         )
 
         for key, payload in cached:
-
             function, addr = key
 
             publish_register(
@@ -212,7 +233,6 @@ def on_disconnect(
     reason_code,
     properties
 ):
-
     global mqtt_connected
 
     with mqtt_lock:
@@ -228,7 +248,6 @@ def on_disconnect(
 # ==================================================
 
 def setup_mqtt():
-
     global mqtt_client
 
     logger.info(
@@ -245,7 +264,6 @@ def setup_mqtt():
     mqtt_client.on_disconnect = on_disconnect
 
     if MQTT_USER:
-
         mqtt_client.username_pw_set(
             username=MQTT_USER,
             password=MQTT_PASSWORD
@@ -282,11 +300,9 @@ def modbus_crc16(data):
     crc = 0xFFFF
 
     for byte in data:
-
         crc ^= byte
 
         for _ in range(8):
-
             if crc & 1:
                 crc = (crc >> 1) ^ 0xA001
             else:
@@ -333,7 +349,6 @@ def publish_register(function, addr, payload):
     )
 
     try:
-
         result = mqtt_client.publish(
             topic,
             payload_json,
@@ -374,9 +389,7 @@ def process_register(function, addr, payload):
     )
 
     with mqtt_lock:
-
         old_payload = last_data.get(key)
-
         last_data[key] = payload
 
     if old_payload is None:
@@ -385,7 +398,6 @@ def process_register(function, addr, payload):
             f"NEW FUNC={function} "
             f"ADDR={addr} DATA={payload}"
         )
-
         return
 
     if old_payload == payload:
@@ -415,7 +427,6 @@ def process_register(function, addr, payload):
         )
 
         if old != new:
-
             logger.info(
                 f"REG[{index}] {old} -> {new}"
             )
@@ -465,7 +476,7 @@ def cleanup_requests():
         )
 
 
-def register_read_request(addr, count):
+def register_read_request(slave, addr, count):
 
     cleanup_requests()
 
@@ -481,6 +492,7 @@ def register_read_request(addr, count):
         )
 
     pending_requests.append({
+        "slave": slave,
         "addr": addr,
         "count": count,
         "time": time.monotonic()
@@ -498,8 +510,9 @@ def register_read_request(addr, count):
 
 def process_read_response(packet):
 
-    byte_count = packet[2]
+    slave = packet[0]
 
+    byte_count = packet[2]
     count = byte_count // 2
 
     payload = struct.unpack(
@@ -513,8 +526,10 @@ def process_read_response(packet):
 
     for index, request in enumerate(pending_requests):
 
-        if request["count"] == count:
-
+        if (
+            request["slave"] == slave
+            and request["count"] == count
+        ):
             match_index = index
             break
 
@@ -523,7 +538,8 @@ def process_read_response(packet):
         serial_stats["unmatched_responses"] += 1
 
         logger.warning(
-            "UNMATCHED RESPONSE "
+            f"UNMATCHED RESPONSE "
+            f"SLAVE={slave:02X} "
             f"FUNC=03 COUNT={count} "
             f"CRC=OK "
             f"RAW={hex_preview(packet)}"
@@ -538,14 +554,17 @@ def process_read_response(packet):
     addr = request["addr"]
 
     stats = ensure_stats(addr, count)
-
     stats["responses"] += 1
 
-    process_register(
-        3,
-        addr,
-        payload
-    )
+    # MQTT пока публикуем только для F0
+
+    if slave == 0xF0:
+
+        process_register(
+            3,
+            addr,
+            payload
+        )
 
 
 # ==================================================
@@ -554,35 +573,174 @@ def process_read_response(packet):
 
 def process_exception(packet):
 
+    slave = packet[0]
     code = packet[2]
 
     cleanup_requests()
 
-    if pending_requests:
+    match_index = None
 
-        request = pending_requests.popleft()
+    for index, request in enumerate(pending_requests):
+        if request["slave"] == slave:
+            match_index = index
+            break
 
-        addr = request["addr"]
-
-        stats = ensure_stats(
-            addr,
-            request["count"]
-        )
-
-        stats["exceptions"] += 1
-
-        logger.debug(
-            f"MODBUS EXCEPTION "
-            f"ADDR={addr} CODE={code}"
-        )
-
-    else:
+    if match_index is None:
 
         logger.warning(
             f"UNMATCHED EXCEPTION "
+            f"SLAVE={slave:02X} "
             f"CODE={code} "
             f"RAW={hex_preview(packet)}"
         )
+
+        return
+
+    request = pending_requests[match_index]
+
+    del pending_requests[match_index]
+
+    addr = request["addr"]
+
+    stats = ensure_stats(
+        addr,
+        request["count"]
+    )
+
+    stats["exceptions"] += 1
+
+
+# ==================================================
+# FRAME IDENTIFICATION
+# ==================================================
+
+def identify_frame(buf):
+    """
+    Return:
+      ("valid", length, kind)
+      ("wait", 0, None)
+      ("invalid", 1, None)
+
+    Supported:
+      03 - request/response
+      04 - request/response
+      10 - write/ack
+      83 - exception for function 03
+    """
+
+    if len(buf) < 2:
+        return "wait", 0, None
+
+    slave = buf[0]
+    func = buf[1]
+
+    if slave not in DEVICE_ADDRESSES:
+        return "invalid", 1, None
+
+    # ------------------------------------------
+    # FUNCTION 83
+    # ------------------------------------------
+
+    if func == 0x83:
+
+        if len(buf) < 5:
+            return "wait", 0, None
+
+        if verify_crc(bytes(buf[:5])):
+            return "valid", 5, "exception03"
+
+        return "invalid", 1, None
+
+    # ------------------------------------------
+    # FUNCTION 03 / 04
+    # ------------------------------------------
+
+    if func in (0x03, 0x04):
+
+        if len(buf) < 3:
+            return "wait", 0, None
+
+        if len(buf) >= 8:
+
+            packet = bytes(buf[:8])
+
+            if verify_crc(packet):
+
+                addr, count = struct.unpack(
+                    ">HH",
+                    packet[2:6]
+                )
+
+                if 1 <= count <= 125:
+
+                    kind = (
+                        "request03"
+                        if func == 0x03
+                        else "request04"
+                    )
+
+                    return "valid", 8, kind
+
+        byte_count = buf[2]
+
+        if (
+            byte_count == 0
+            or byte_count > 250
+            or byte_count % 2
+        ):
+            return "invalid", 1, None
+
+        packet_size = byte_count + 5
+
+        if len(buf) < packet_size:
+            return "wait", 0, None
+
+        if verify_crc(bytes(buf[:packet_size])):
+
+            kind = (
+                "response03"
+                if func == 0x03
+                else "response04"
+            )
+
+            return "valid", packet_size, kind
+
+        return "invalid", 1, None
+
+    # ------------------------------------------
+    # FUNCTION 16
+    # ------------------------------------------
+
+    if func == 0x10:
+
+        if len(buf) < 7:
+            return "wait", 0, None
+
+        if len(buf) >= 8:
+
+            if verify_crc(bytes(buf[:8])):
+                return "valid", 8, "ack16"
+
+        byte_count = buf[6]
+
+        if (
+            byte_count == 0
+            or byte_count > 250
+            or byte_count % 2
+        ):
+            return "invalid", 1, None
+
+        packet_size = byte_count + 9
+
+        if len(buf) < packet_size:
+            return "wait", 0, None
+
+        if verify_crc(bytes(buf[:packet_size])):
+            return "valid", packet_size, "write16"
+
+        return "invalid", 1, None
+
+    return "invalid", 1, None
 
 
 # ==================================================
@@ -595,10 +753,17 @@ def decode_buffer(buf):
 
         cleanup_requests()
 
-        if len(buf) < 5:
+        if len(buf) < 2:
             return buf
 
-        pos = buf.find(0xF0)
+        pos = next(
+            (
+                i
+                for i, value in enumerate(buf)
+                if value in DEVICE_ADDRESSES
+            ),
+            -1
+        )
 
         if pos < 0:
 
@@ -613,66 +778,44 @@ def decode_buffer(buf):
 
             del buf[:pos]
 
-        if len(buf) < 5:
+        status, packet_size, kind = identify_frame(buf)
+
+        if status == "wait":
             return buf
 
-        func = buf[1]
+        if status == "invalid":
 
-        # ==========================================
-        # FUNCTION 16
-        # ==========================================
+            serial_stats["invalid_frames"] += 1
+            serial_stats["discarded_bytes"] += 1
 
-        if func == 0x10:
+            del buf[0]
+            continue
 
-            # First check the short 8-byte response.
-            if len(buf) >= 8:
+        packet = bytes(buf[:packet_size])
 
-                short_packet = bytes(buf[:8])
+        register_frame(packet)
 
-                if verify_crc(short_packet):
+        slave = packet[0]
 
-                    serial_stats["valid_frames"] += 1
+        # ------------------------------------------
+        # FUNCTION 16 DATA
+        # ------------------------------------------
 
-                    del buf[:8]
-                    continue
+        if kind == "write16":
 
-            if len(buf) < 7:
-                return buf
+            addr = struct.unpack(
+                ">H",
+                packet[2:4]
+            )[0]
 
-            byte_count = buf[6]
+            count = packet[6] // 2
 
-            if (
-                byte_count == 0
-                or byte_count > 250
-                or byte_count % 2
-            ):
+            payload = struct.unpack(
+                f">{count}h",
+                packet[7:-2]
+            )
 
-                serial_stats["invalid_frames"] += 1
-
-                del buf[0]
-                continue
-
-            packet_size = byte_count + 9
-
-            if len(buf) < packet_size:
-                return buf
-
-            packet = bytes(buf[:packet_size])
-
-            if verify_crc(packet):
-
-                addr = struct.unpack(
-                    ">H", packet[2:4]
-                )[0]
-
-                count = byte_count // 2
-
-                payload = struct.unpack(
-                    f">{count}h",
-                    packet[7:-2]
-                )
-
-                serial_stats["valid_frames"] += 1
+            if slave == 0xF0:
 
                 process_register(
                     10,
@@ -680,120 +823,59 @@ def decode_buffer(buf):
                     payload
                 )
 
-                del buf[:packet_size]
-                continue
+        # ------------------------------------------
+        # FUNCTION 03 REQUEST
+        # ------------------------------------------
 
-            serial_stats["crc_errors"] += 1
+        elif kind == "request03":
 
-            logger.debug(
-                f"CRC ERROR FUNC=10 "
-                f"RAW={hex_preview(packet)}"
+            addr, count = struct.unpack(
+                ">HH",
+                packet[2:6]
             )
 
-            del buf[0]
-            continue
+            if slave == 0xF0:
 
-        # ==========================================
-        # FUNCTION 03
-        # ==========================================
+                register_read_request(
+                    slave,
+                    addr,
+                    count
+                )
 
-        elif func == 0x03:
+        # ------------------------------------------
+        # FUNCTION 03 RESPONSE
+        # ------------------------------------------
 
-            # Request: 8 bytes.
-            if len(buf) >= 8:
+        elif kind == "response03":
 
-                request_packet = bytes(buf[:8])
-
-                if verify_crc(request_packet):
-
-                    addr, count = struct.unpack(
-                        ">HH",
-                        request_packet[2:6]
-                    )
-
-                    if 1 <= count <= 125:
-
-                        serial_stats["valid_frames"] += 1
-
-                        register_read_request(
-                            addr,
-                            count
-                        )
-
-                        del buf[:8]
-                        continue
-
-            # Response: byte_count + 5 bytes.
-            byte_count = buf[2]
-
-            if (
-                byte_count == 0
-                or byte_count > 250
-                or byte_count % 2
-            ):
-
-                serial_stats["invalid_frames"] += 1
-
-                del buf[0]
-                continue
-
-            packet_size = byte_count + 5
-
-            if len(buf) < packet_size:
-                return buf
-
-            packet = bytes(buf[:packet_size])
-
-            if verify_crc(packet):
-
-                serial_stats["valid_frames"] += 1
+            if slave == 0xF0:
 
                 process_read_response(packet)
 
-                del buf[:packet_size]
-                continue
+        # ------------------------------------------
+        # FUNCTION 03 EXCEPTION
+        # ------------------------------------------
 
-            serial_stats["crc_errors"] += 1
+        elif kind == "exception03":
 
-            logger.debug(
-                f"CRC ERROR FUNC=03 "
-                f"RAW={hex_preview(packet)}"
-            )
-
-            del buf[0]
-            continue
-
-        # ==========================================
-        # FUNCTION 83 - EXCEPTION
-        # ==========================================
-
-        elif func == 0x83:
-
-            packet = bytes(buf[:5])
-
-            if verify_crc(packet):
-
-                serial_stats["valid_frames"] += 1
+            if slave == 0xF0:
 
                 process_exception(packet)
 
-                del buf[:5]
-                continue
-
-            serial_stats["crc_errors"] += 1
-
-            del buf[0]
-            continue
-
-        # ==========================================
-        # UNKNOWN FUNCTION
-        # ==========================================
+        # ------------------------------------------
+        # OTHER FRAMES
+        # ------------------------------------------
 
         else:
 
-            serial_stats["invalid_frames"] += 1
+            logger.debug(
+                f"FRAME "
+                f"SLAVE={slave:02X} "
+                f"TYPE={kind} "
+                f"LEN={packet_size}"
+            )
 
-            del buf[0]
+        del buf[:packet_size]
 
 
 # ==================================================
@@ -817,14 +899,20 @@ def print_statistics():
         connected = mqtt_connected
 
     logger.info("=" * 60)
+
     logger.info(
         f"GHP-MM08 DIAGNOSTICS v{VERSION}"
     )
+
     logger.info("=" * 60)
 
     logger.info(
         f"UPTIME={int(now - start_time)} seconds"
     )
+
+    # ------------------------------------------
+    # SERIAL
+    # ------------------------------------------
 
     logger.info("SERIAL STATISTICS")
 
@@ -841,6 +929,35 @@ def print_statistics():
         logger.info(
             f"{key.upper()}={serial_stats[key]}"
         )
+
+    # ------------------------------------------
+    # DEVICES
+    # ------------------------------------------
+
+    logger.info("MODBUS DEVICES")
+
+    for slave in DEVICE_ADDRESSES:
+
+        stats = device_stats[slave]
+
+        logger.info(
+            f"DEVICE={slave:02X} "
+            f"FRAMES={stats['frames']} "
+            f"BYTES={stats['bytes']}"
+        )
+
+        for function, count in sorted(
+            stats["functions"].items()
+        ):
+
+            logger.info(
+                f"  FUNC={function:02X} "
+                f"COUNT={count}"
+            )
+
+    # ------------------------------------------
+    # FUNCTION 03
+    # ------------------------------------------
 
     logger.info("MODBUS FUNCTION 03")
 
@@ -881,10 +998,15 @@ def print_statistics():
         age = now - request["time"]
 
         logger.info(
-            f"PENDING ADDR={request['addr']} "
+            f"PENDING SLAVE={request['slave']:02X} "
+            f"ADDR={request['addr']} "
             f"COUNT={request['count']} "
             f"AGE={age:.2f}s"
         )
+
+    # ------------------------------------------
+    # MQTT
+    # ------------------------------------------
 
     logger.info("MQTT STATISTICS")
 
