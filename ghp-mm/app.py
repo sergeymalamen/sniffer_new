@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 
-import serial
-import struct
-import time
 import json
 import logging
+import struct
 import threading
+import time
 
 from collections import deque
 
+import serial
 import paho.mqtt.client as mqtt
 
 
@@ -16,7 +16,7 @@ import paho.mqtt.client as mqtt
 # CONFIGURATION
 # ==================================================
 
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 
 CONFIG_FILE = "/data/options.json"
 
@@ -34,15 +34,14 @@ MQTT_PASSWORD = ""
 
 MQTT_PREFIX = "GHP"
 
-READ_DELAY = 0.05
-
-REQUEST_TIMEOUT = 10
+READ_DELAY = 0.01
+REQUEST_TIMEOUT = 10.0
 
 MAX_PENDING = 32
-
 MAX_BUFFER = 8192
 
-STATS_INTERVAL = 60
+STATS_INTERVAL = 60.0
+MAX_HEX_LOG = 128
 
 
 # ==================================================
@@ -67,30 +66,22 @@ try:
         options = json.load(f)
 
     MQTT_HOST = options.get(
-        "mqtt_host",
-        MQTT_HOST
+        "mqtt_host", MQTT_HOST
     )
 
     MQTT_PORT = int(
-        options.get(
-            "mqtt_port",
-            MQTT_PORT
-        )
+        options.get("mqtt_port", MQTT_PORT)
     )
 
     MQTT_USER = options.get(
-        "mqtt_user",
-        MQTT_USER
+        "mqtt_user", MQTT_USER
     )
 
     MQTT_PASSWORD = options.get(
-        "mqtt_password",
-        MQTT_PASSWORD
+        "mqtt_password", MQTT_PASSWORD
     )
 
-    logger.info(
-        "Настройки MQTT загружены"
-    )
+    logger.info("Настройки MQTT загружены")
 
 except Exception as e:
 
@@ -100,26 +91,74 @@ except Exception as e:
 
 
 # ==================================================
-# GLOBAL VARIABLES
+# GLOBAL STATE
 # ==================================================
 
 buffer = bytearray()
 
-last_data = {}
-
 pending_requests = deque()
+
+last_data = {}
 
 request_stats = {}
 
-unmatched_responses = 0
-
-mqtt_connected = False
-
 mqtt_client = None
+mqtt_connected = False
 
 mqtt_lock = threading.Lock()
 
-last_stats_time = time.monotonic()
+start_time = time.monotonic()
+last_stats_time = start_time
+
+serial_stats = {
+    "rx_bytes": 0,
+    "valid_frames": 0,
+    "crc_errors": 0,
+    "invalid_frames": 0,
+    "discarded_bytes": 0,
+    "buffer_overflows": 0,
+    "serial_errors": 0,
+    "unmatched_responses": 0,
+    "expired_requests": 0,
+    "queue_overflows": 0,
+    "mqtt_publish_errors": 0
+}
+
+
+# ==================================================
+# HELPERS
+# ==================================================
+
+def hex_preview(data):
+
+    raw = bytes(data)
+
+    if len(raw) > MAX_HEX_LOG:
+        return (
+            raw[:MAX_HEX_LOG].hex(" ")
+            + " ..."
+        )
+
+    return raw.hex(" ")
+
+
+def ensure_stats(addr, count):
+
+    if addr not in request_stats:
+
+        request_stats[addr] = {
+            "requests": 0,
+            "responses": 0,
+            "exceptions": 0,
+            "timeouts": 0,
+            "count": count
+        }
+
+        logger.info(
+            f"NEW MODBUS ADDRESS={addr}"
+        )
+
+    return request_stats[addr]
 
 
 # ==================================================
@@ -140,16 +179,11 @@ def on_connect(
 
         with mqtt_lock:
             mqtt_connected = True
+            cached = list(last_data.items())
 
         logger.info(
             "MQTT: подключение установлено"
         )
-
-        # Восстановление последних данных
-        # после переподключения
-
-        with mqtt_lock:
-            cached = list(last_data.items())
 
         for key, payload in cached:
 
@@ -190,7 +224,7 @@ def on_disconnect(
 
 
 # ==================================================
-# MQTT INITIALIZATION
+# MQTT SETUP
 # ==================================================
 
 def setup_mqtt():
@@ -254,15 +288,11 @@ def modbus_crc16(data):
         for _ in range(8):
 
             if crc & 1:
-
-                crc >>= 1
-                crc ^= 0xA001
-
+                crc = (crc >> 1) ^ 0xA001
             else:
-
                 crc >>= 1
 
-    return crc
+    return crc & 0xFFFF
 
 
 def verify_crc(data):
@@ -271,8 +301,7 @@ def verify_crc(data):
         return False
 
     received = struct.unpack(
-        "<H",
-        data[-2:]
+        "<H", data[-2:]
     )[0]
 
     calculated = modbus_crc16(
@@ -291,7 +320,7 @@ def publish_register(function, addr, payload):
     with mqtt_lock:
         connected = mqtt_connected
 
-    if not connected:
+    if not connected or mqtt_client is None:
         return
 
     topic = (
@@ -314,12 +343,16 @@ def publish_register(function, addr, payload):
 
         if result.rc != mqtt.MQTT_ERR_SUCCESS:
 
+            serial_stats["mqtt_publish_errors"] += 1
+
             logger.error(
-                f"MQTT publish error: "
-                f"{topic} rc={result.rc}"
+                f"MQTT publish error "
+                f"topic={topic} rc={result.rc}"
             )
 
     except Exception as e:
+
+        serial_stats["mqtt_publish_errors"] += 1
 
         logger.error(
             f"MQTT publish exception: {e}"
@@ -334,8 +367,6 @@ def process_register(function, addr, payload):
 
     key = (function, addr)
 
-    # Публикация каждого полученного пакета
-
     publish_register(
         function,
         addr,
@@ -343,15 +374,16 @@ def process_register(function, addr, payload):
     )
 
     with mqtt_lock:
+
         old_payload = last_data.get(key)
+
         last_data[key] = payload
 
     if old_payload is None:
 
         logger.info(
             f"NEW FUNC={function} "
-            f"ADDR={addr} "
-            f"DATA={payload}"
+            f"ADDR={addr} DATA={payload}"
         )
 
         return
@@ -363,16 +395,12 @@ def process_register(function, addr, payload):
         f"CHANGED FUNC={function} ADDR={addr}"
     )
 
-    if len(old_payload) != len(payload):
+    max_count = max(
+        len(old_payload),
+        len(payload)
+    )
 
-        logger.info(
-            f"COUNT {len(old_payload)} "
-            f"-> {len(payload)}"
-        )
-
-    for index in range(
-        max(len(old_payload), len(payload))
-    ):
+    for index in range(max_count):
 
         old = (
             old_payload[index]
@@ -394,80 +422,27 @@ def process_register(function, addr, payload):
 
 
 # ==================================================
-# STATISTICS
-# ==================================================
-
-def ensure_stats(addr, count):
-
-    if addr not in request_stats:
-
-        request_stats[addr] = {
-            "requests": 0,
-            "responses": 0,
-            "exceptions": 0,
-            "timeouts": 0,
-            "count": count
-        }
-
-        logger.info(
-            f"NEW MODBUS ADDRESS: {addr}"
-        )
-
-    return request_stats[addr]
-
-
-def print_statistics():
-
-    global last_stats_time
-
-    now = time.monotonic()
-
-    if now - last_stats_time < STATS_INTERVAL:
-        return
-
-    last_stats_time = now
-
-    logger.info("=" * 60)
-    logger.info("MODBUS FUNCTION 03 STATISTICS")
-    logger.info("=" * 60)
-
-    logger.info(
-        f"UPTIME: {int(now - start_time)} seconds"
-    )
-
-    if not request_stats:
-
-        logger.info(
-            "Пока нет запросов функции 03"
-        )
-
-    for addr in sorted(request_stats):
-
-        stats = request_stats[addr]
-
-        logger.info(
-            f"ADDR={addr} "
-            f"REQUESTS={stats['requests']} "
-            f"RESPONSES={stats['responses']} "
-            f"EXCEPTIONS={stats['exceptions']} "
-            f"TIMEOUTS={stats['timeouts']} "
-            f"COUNT={stats['count']}"
-        )
-
-    logger.info(
-        f"UNMATCHED RESPONSES={unmatched_responses}"
-    )
-
-    logger.info(
-        f"PENDING REQUESTS={len(pending_requests)}"
-    )
-
-    logger.info("=" * 60)
-
-
-# ==================================================
 # REQUEST TRACKING
 # ==================================================
+
+def expire_request(request, reason):
+
+    addr = request["addr"]
+    count = request["count"]
+
+    stats = ensure_stats(addr, count)
+
+    stats["timeouts"] += 1
+
+    serial_stats["expired_requests"] += 1
+
+    logger.debug(
+        f"REQUEST REMOVED "
+        f"ADDR={addr} "
+        f"COUNT={count} "
+        f"REASON={reason}"
+    )
+
 
 def cleanup_requests():
 
@@ -477,22 +452,16 @@ def cleanup_requests():
 
         request = pending_requests[0]
 
-        if now - request["time"] <= REQUEST_TIMEOUT:
+        age = now - request["time"]
+
+        if age <= REQUEST_TIMEOUT:
             break
 
         expired = pending_requests.popleft()
 
-        addr = expired["addr"]
-
-        stats = ensure_stats(
-            addr,
-            expired["count"]
-        )
-
-        stats["timeouts"] += 1
-
-        logger.debug(
-            f"REQUEST TIMEOUT ADDR={addr}"
+        expire_request(
+            expired,
+            "timeout"
         )
 
 
@@ -504,12 +473,12 @@ def register_read_request(addr, count):
 
         expired = pending_requests.popleft()
 
-        stats = ensure_stats(
-            expired["addr"],
-            expired["count"]
-        )
+        serial_stats["queue_overflows"] += 1
 
-        stats["timeouts"] += 1
+        expire_request(
+            expired,
+            "queue_overflow"
+        )
 
     pending_requests.append({
         "addr": addr,
@@ -517,10 +486,7 @@ def register_read_request(addr, count):
         "time": time.monotonic()
     })
 
-    stats = ensure_stats(
-        addr,
-        count
-    )
+    stats = ensure_stats(addr, count)
 
     stats["requests"] += 1
     stats["count"] = count
@@ -532,12 +498,7 @@ def register_read_request(addr, count):
 
 def process_read_response(packet):
 
-    global unmatched_responses
-
     byte_count = packet[2]
-
-    if byte_count == 0 or byte_count % 2:
-        return
 
     count = byte_count // 2
 
@@ -547,17 +508,6 @@ def process_read_response(packet):
     )
 
     cleanup_requests()
-
-    if not pending_requests:
-
-        unmatched_responses += 1
-
-        logger.warning(
-            f"READ RESPONSE without request "
-            f"COUNT={count}"
-        )
-
-        return
 
     match_index = None
 
@@ -570,10 +520,13 @@ def process_read_response(packet):
 
     if match_index is None:
 
-        unmatched_responses += 1
+        serial_stats["unmatched_responses"] += 1
 
         logger.warning(
-            f"READ RESPONSE unmatched COUNT={count}"
+            "UNMATCHED RESPONSE "
+            f"FUNC=03 COUNT={count} "
+            f"CRC=OK "
+            f"RAW={hex_preview(packet)}"
         )
 
         return
@@ -584,10 +537,7 @@ def process_read_response(packet):
 
     addr = request["addr"]
 
-    stats = ensure_stats(
-        addr,
-        count
-    )
+    stats = ensure_stats(addr, count)
 
     stats["responses"] += 1
 
@@ -596,6 +546,43 @@ def process_read_response(packet):
         addr,
         payload
     )
+
+
+# ==================================================
+# FUNCTION 03 EXCEPTION
+# ==================================================
+
+def process_exception(packet):
+
+    code = packet[2]
+
+    cleanup_requests()
+
+    if pending_requests:
+
+        request = pending_requests.popleft()
+
+        addr = request["addr"]
+
+        stats = ensure_stats(
+            addr,
+            request["count"]
+        )
+
+        stats["exceptions"] += 1
+
+        logger.debug(
+            f"MODBUS EXCEPTION "
+            f"ADDR={addr} CODE={code}"
+        )
+
+    else:
+
+        logger.warning(
+            f"UNMATCHED EXCEPTION "
+            f"CODE={code} "
+            f"RAW={hex_preview(packet)}"
+        )
 
 
 # ==================================================
@@ -614,9 +601,16 @@ def decode_buffer(buf):
         pos = buf.find(0xF0)
 
         if pos < 0:
-            return bytearray()
+
+            serial_stats["discarded_bytes"] += len(buf)
+
+            buf.clear()
+            return buf
 
         if pos > 0:
+
+            serial_stats["discarded_bytes"] += pos
+
             del buf[:pos]
 
         if len(buf) < 5:
@@ -624,11 +618,23 @@ def decode_buffer(buf):
 
         func = buf[1]
 
-        # ------------------------------------------
+        # ==========================================
         # FUNCTION 16
-        # ------------------------------------------
+        # ==========================================
 
-        if func == 16:
+        if func == 0x10:
+
+            # First check the short 8-byte response.
+            if len(buf) >= 8:
+
+                short_packet = bytes(buf[:8])
+
+                if verify_crc(short_packet):
+
+                    serial_stats["valid_frames"] += 1
+
+                    del buf[:8]
+                    continue
 
             if len(buf) < 7:
                 return buf
@@ -641,6 +647,8 @@ def decode_buffer(buf):
                 or byte_count % 2
             ):
 
+                serial_stats["invalid_frames"] += 1
+
                 del buf[0]
                 continue
 
@@ -649,15 +657,12 @@ def decode_buffer(buf):
             if len(buf) < packet_size:
                 return buf
 
-            packet = bytes(
-                buf[:packet_size]
-            )
+            packet = bytes(buf[:packet_size])
 
             if verify_crc(packet):
 
                 addr = struct.unpack(
-                    ">H",
-                    packet[2:4]
+                    ">H", packet[2:4]
                 )[0]
 
                 count = byte_count // 2
@@ -666,6 +671,8 @@ def decode_buffer(buf):
                     f">{count}h",
                     packet[7:-2]
                 )
+
+                serial_stats["valid_frames"] += 1
 
                 process_register(
                     10,
@@ -676,26 +683,23 @@ def decode_buffer(buf):
                 del buf[:packet_size]
                 continue
 
-            # Короткое подтверждение функции 16
+            serial_stats["crc_errors"] += 1
 
-            if len(buf) >= 8:
-
-                short_packet = bytes(buf[:8])
-
-                if verify_crc(short_packet):
-
-                    del buf[:8]
-                    continue
+            logger.debug(
+                f"CRC ERROR FUNC=10 "
+                f"RAW={hex_preview(packet)}"
+            )
 
             del buf[0]
             continue
 
-        # ------------------------------------------
+        # ==========================================
         # FUNCTION 03
-        # ------------------------------------------
+        # ==========================================
 
-        elif func == 3:
+        elif func == 0x03:
 
+            # Request: 8 bytes.
             if len(buf) >= 8:
 
                 request_packet = bytes(buf[:8])
@@ -709,6 +713,8 @@ def decode_buffer(buf):
 
                     if 1 <= count <= 125:
 
+                        serial_stats["valid_frames"] += 1
+
                         register_read_request(
                             addr,
                             count
@@ -717,6 +723,7 @@ def decode_buffer(buf):
                         del buf[:8]
                         continue
 
+            # Response: byte_count + 5 bytes.
             byte_count = buf[2]
 
             if (
@@ -724,6 +731,8 @@ def decode_buffer(buf):
                 or byte_count > 250
                 or byte_count % 2
             ):
+
+                serial_stats["invalid_frames"] += 1
 
                 del buf[0]
                 continue
@@ -733,64 +742,162 @@ def decode_buffer(buf):
             if len(buf) < packet_size:
                 return buf
 
-            packet = bytes(
-                buf[:packet_size]
-            )
+            packet = bytes(buf[:packet_size])
 
             if verify_crc(packet):
 
-                process_read_response(
-                    packet
-                )
+                serial_stats["valid_frames"] += 1
+
+                process_read_response(packet)
 
                 del buf[:packet_size]
                 continue
 
+            serial_stats["crc_errors"] += 1
+
+            logger.debug(
+                f"CRC ERROR FUNC=03 "
+                f"RAW={hex_preview(packet)}"
+            )
+
             del buf[0]
             continue
 
-        # ------------------------------------------
-        # MODBUS EXCEPTION 83
-        # ------------------------------------------
+        # ==========================================
+        # FUNCTION 83 - EXCEPTION
+        # ==========================================
 
         elif func == 0x83:
-
-            if len(buf) < 5:
-                return buf
 
             packet = bytes(buf[:5])
 
             if verify_crc(packet):
 
-                if pending_requests:
+                serial_stats["valid_frames"] += 1
 
-                    request = pending_requests.popleft()
-
-                    addr = request["addr"]
-
-                    stats = ensure_stats(
-                        addr,
-                        request["count"]
-                    )
-
-                    stats["exceptions"] += 1
-
-                logger.warning(
-                    f"MODBUS EXCEPTION 03: "
-                    f"code={packet[2]}"
-                )
+                process_exception(packet)
 
                 del buf[:5]
                 continue
 
+            serial_stats["crc_errors"] += 1
+
             del buf[0]
             continue
 
-        # ------------------------------------------
+        # ==========================================
         # UNKNOWN FUNCTION
-        # ------------------------------------------
+        # ==========================================
 
-        del buf[0]
+        else:
+
+            serial_stats["invalid_frames"] += 1
+
+            del buf[0]
+
+
+# ==================================================
+# DIAGNOSTIC STATISTICS
+# ==================================================
+
+def print_statistics():
+
+    global last_stats_time
+
+    now = time.monotonic()
+
+    if now - last_stats_time < STATS_INTERVAL:
+        return
+
+    last_stats_time = now
+
+    cleanup_requests()
+
+    with mqtt_lock:
+        connected = mqtt_connected
+
+    logger.info("=" * 60)
+    logger.info(
+        f"GHP-MM08 DIAGNOSTICS v{VERSION}"
+    )
+    logger.info("=" * 60)
+
+    logger.info(
+        f"UPTIME={int(now - start_time)} seconds"
+    )
+
+    logger.info("SERIAL STATISTICS")
+
+    for key in (
+        "rx_bytes",
+        "valid_frames",
+        "crc_errors",
+        "invalid_frames",
+        "discarded_bytes",
+        "buffer_overflows",
+        "serial_errors"
+    ):
+
+        logger.info(
+            f"{key.upper()}={serial_stats[key]}"
+        )
+
+    logger.info("MODBUS FUNCTION 03")
+
+    for addr in sorted(request_stats):
+
+        stats = request_stats[addr]
+
+        logger.info(
+            f"ADDR={addr} "
+            f"REQUESTS={stats['requests']} "
+            f"RESPONSES={stats['responses']} "
+            f"EXCEPTIONS={stats['exceptions']} "
+            f"TIMEOUTS={stats['timeouts']} "
+            f"COUNT={stats['count']}"
+        )
+
+    logger.info(
+        "UNMATCHED_RESPONSES="
+        f"{serial_stats['unmatched_responses']}"
+    )
+
+    logger.info(
+        "EXPIRED_REQUESTS="
+        f"{serial_stats['expired_requests']}"
+    )
+
+    logger.info(
+        "QUEUE_OVERFLOWS="
+        f"{serial_stats['queue_overflows']}"
+    )
+
+    logger.info(
+        f"PENDING_REQUESTS={len(pending_requests)}"
+    )
+
+    for request in list(pending_requests)[:5]:
+
+        age = now - request["time"]
+
+        logger.info(
+            f"PENDING ADDR={request['addr']} "
+            f"COUNT={request['count']} "
+            f"AGE={age:.2f}s"
+        )
+
+    logger.info("MQTT STATISTICS")
+
+    logger.info(
+        f"CONNECTED={connected}"
+    )
+
+    logger.info(
+        "PUBLISH_ERRORS="
+        f"{serial_stats['mqtt_publish_errors']}"
+    )
+
+    logger.info("=" * 60)
 
 
 # ==================================================
@@ -833,12 +940,7 @@ def open_serial():
 # MAIN
 # ==================================================
 
-start_time = time.monotonic()
-
-
 def main():
-
-    global buffer
 
     logger.info(
         f"GHP-MM08 MQTT Bridge v{VERSION}"
@@ -856,23 +958,23 @@ def main():
 
         try:
 
-            data = ser.read(1)
+            waiting = ser.in_waiting
 
-            if ser.in_waiting:
+            if waiting:
 
-                data += ser.read(
-                    ser.in_waiting
+                data = ser.read(
+                    min(waiting, 4096)
                 )
 
-            if data:
+                serial_stats["rx_bytes"] += len(data)
 
                 buffer.extend(data)
 
-                buffer = decode_buffer(
-                    buffer
-                )
+                decode_buffer(buffer)
 
                 if len(buffer) > MAX_BUFFER:
+
+                    serial_stats["buffer_overflows"] += 1
 
                     logger.warning(
                         "Serial buffer overflow: reset"
@@ -880,7 +982,14 @@ def main():
 
                     buffer.clear()
 
-                    pending_requests.clear()
+                    while pending_requests:
+
+                        request = pending_requests.popleft()
+
+                        expire_request(
+                            request,
+                            "buffer_overflow"
+                        )
 
             cleanup_requests()
 
@@ -889,6 +998,8 @@ def main():
             time.sleep(READ_DELAY)
 
         except serial.SerialException as e:
+
+            serial_stats["serial_errors"] += 1
 
             logger.error(
                 f"Serial error: {e}"
@@ -900,7 +1011,15 @@ def main():
                 pass
 
             buffer.clear()
-            pending_requests.clear()
+
+            while pending_requests:
+
+                request = pending_requests.popleft()
+
+                expire_request(
+                    request,
+                    "serial_error"
+                )
 
             ser = open_serial()
 
