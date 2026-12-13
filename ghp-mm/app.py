@@ -16,7 +16,7 @@ import paho.mqtt.client as mqtt
 # CONFIGURATION
 # ==================================================
 
-VERSION = "2.5.3"
+VERSION = "2.5.4"
 
 CONFIG_FILE = "/data/options.json"
 
@@ -44,6 +44,8 @@ STATS_INTERVAL = 60.0
 MAX_HEX_LOG = 128
 
 DEVICE_ADDRESSES = (0xF0, 0xFB, 0xE0)
+
+HISTORY_SIZE = 10
 
 
 # ==================================================
@@ -97,14 +99,17 @@ except Exception as e:
 buffer = bytearray()
 
 pending_requests = deque()
+frame_history = deque(maxlen=HISTORY_SIZE)
 
 last_data = {}
-
 request_stats = {}
+
+# Новые словари анализа FB и E0
+fb_registers = {}
+e0_registers = {}
 
 mqtt_client = None
 mqtt_connected = False
-
 mqtt_lock = threading.Lock()
 
 start_time = time.monotonic()
@@ -182,6 +187,36 @@ def register_frame(packet):
     functions[function] = (
         functions.get(function, 0) + 1
     )
+
+
+def remember_frame(packet, kind):
+
+    frame_history.append({
+        "time": time.monotonic(),
+        "slave": packet[0],
+        "kind": kind,
+        "raw": bytes(packet)
+    })
+
+
+def log_frame_history():
+
+    now = time.monotonic()
+
+    logger.warning(
+        "LAST VALID FRAMES:"
+    )
+
+    for frame in frame_history:
+
+        age = now - frame["time"]
+
+        logger.warning(
+            f"  AGE={age:.2f}s "
+            f"SLAVE={frame['slave']:02X} "
+            f"TYPE={frame['kind']} "
+            f"RAW={hex_preview(frame['raw'])}"
+        )
 
 
 # ==================================================
@@ -407,12 +442,9 @@ def process_register(function, addr, payload):
         f"CHANGED FUNC={function} ADDR={addr}"
     )
 
-    max_count = max(
-        len(old_payload),
-        len(payload)
-    )
-
-    for index in range(max_count):
+    for index in range(
+        max(len(old_payload), len(payload))
+    ):
 
         old = (
             old_payload[index]
@@ -429,6 +461,74 @@ def process_register(function, addr, payload):
         if old != new:
             logger.info(
                 f"REG[{index}] {old} -> {new}"
+            )
+
+
+# ==================================================
+# FB / E0 REGISTER ANALYSIS
+# ==================================================
+
+def analyze_register_block(slave, addr, payload):
+
+    if slave == 0xFB:
+        blocks = fb_registers
+        name = "FB"
+
+    elif slave == 0xE0:
+        blocks = e0_registers
+        name = "E0"
+
+    else:
+        return
+
+    key = (addr, len(payload))
+    now = time.monotonic()
+
+    if key not in blocks:
+
+        blocks[key] = {
+            "data": payload,
+            "frames": 1,
+            "changes": 0,
+            "last_change": now
+        }
+
+        logger.info(
+            f"NEW {name} BLOCK "
+            f"ADDR={addr} "
+            f"COUNT={len(payload)} "
+            f"DATA={payload}"
+        )
+
+        return
+
+    block = blocks[key]
+    block["frames"] += 1
+
+    old_payload = block["data"]
+
+    if old_payload == payload:
+        return
+
+    block["changes"] += 1
+    block["last_change"] = now
+    block["data"] = payload
+
+    logger.info(
+        f"{name} BLOCK CHANGED "
+        f"ADDR={addr} "
+        f"COUNT={len(payload)}"
+    )
+
+    for index, (old, new) in enumerate(
+        zip(old_payload, payload)
+    ):
+
+        if old != new:
+
+            logger.info(
+                f"  REG[{index}] "
+                f"{old} -> {new}"
             )
 
 
@@ -545,6 +645,8 @@ def process_read_response(packet):
             f"RAW={hex_preview(packet)}"
         )
 
+        log_frame_history()
+
         return
 
     request = pending_requests[match_index]
@@ -555,8 +657,6 @@ def process_read_response(packet):
 
     stats = ensure_stats(addr, count)
     stats["responses"] += 1
-
-    # MQTT пока публикуем только для F0
 
     if slave == 0xF0:
 
@@ -590,8 +690,7 @@ def process_exception(packet):
         logger.warning(
             f"UNMATCHED EXCEPTION "
             f"SLAVE={slave:02X} "
-            f"CODE={code} "
-            f"RAW={hex_preview(packet)}"
+            f"CODE={code}"
         )
 
         return
@@ -615,18 +714,6 @@ def process_exception(packet):
 # ==================================================
 
 def identify_frame(buf):
-    """
-    Return:
-      ("valid", length, kind)
-      ("wait", 0, None)
-      ("invalid", 1, None)
-
-    Supported:
-      03 - request/response
-      04 - request/response
-      10 - write/ack
-      83 - exception for function 03
-    """
 
     if len(buf) < 2:
         return "wait", 0, None
@@ -823,6 +910,14 @@ def decode_buffer(buf):
                     payload
                 )
 
+            elif slave in (0xFB, 0xE0):
+
+                analyze_register_block(
+                    slave,
+                    addr,
+                    payload
+                )
+
         # ------------------------------------------
         # FUNCTION 03 REQUEST
         # ------------------------------------------
@@ -875,12 +970,46 @@ def decode_buffer(buf):
                 f"LEN={packet_size}"
             )
 
+        remember_frame(packet, kind)
+
         del buf[:packet_size]
 
 
 # ==================================================
 # DIAGNOSTIC STATISTICS
 # ==================================================
+
+def print_block_statistics(name, blocks):
+
+    logger.info(
+        f"{name} REGISTER BLOCKS"
+    )
+
+    if not blocks:
+
+        logger.info(
+            "  No blocks detected"
+        )
+
+        return
+
+    now = time.monotonic()
+
+    for key in sorted(blocks):
+
+        addr, count = key
+        block = blocks[key]
+
+        age = now - block["last_change"]
+
+        logger.info(
+            f"ADDR={addr} "
+            f"COUNT={count} "
+            f"FRAMES={block['frames']} "
+            f"CHANGES={block['changes']} "
+            f"LAST_CHANGE={age:.0f}s ago"
+        )
+
 
 def print_statistics():
 
@@ -910,10 +1039,6 @@ def print_statistics():
         f"UPTIME={int(now - start_time)} seconds"
     )
 
-    # ------------------------------------------
-    # SERIAL
-    # ------------------------------------------
-
     logger.info("SERIAL STATISTICS")
 
     for key in (
@@ -929,10 +1054,6 @@ def print_statistics():
         logger.info(
             f"{key.upper()}={serial_stats[key]}"
         )
-
-    # ------------------------------------------
-    # DEVICES
-    # ------------------------------------------
 
     logger.info("MODBUS DEVICES")
 
@@ -955,9 +1076,17 @@ def print_statistics():
                 f"COUNT={count}"
             )
 
-    # ------------------------------------------
-    # FUNCTION 03
-    # ------------------------------------------
+    # Новая статистика FB/E0
+
+    print_block_statistics(
+        "FB",
+        fb_registers
+    )
+
+    print_block_statistics(
+        "E0",
+        e0_registers
+    )
 
     logger.info("MODBUS FUNCTION 03")
 
@@ -992,21 +1121,6 @@ def print_statistics():
     logger.info(
         f"PENDING_REQUESTS={len(pending_requests)}"
     )
-
-    for request in list(pending_requests)[:5]:
-
-        age = now - request["time"]
-
-        logger.info(
-            f"PENDING SLAVE={request['slave']:02X} "
-            f"ADDR={request['addr']} "
-            f"COUNT={request['count']} "
-            f"AGE={age:.2f}s"
-        )
-
-    # ------------------------------------------
-    # MQTT
-    # ------------------------------------------
 
     logger.info("MQTT STATISTICS")
 
