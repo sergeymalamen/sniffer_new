@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus monitor, MQTT bridge and correlation analyzer v2.6.0."""
+"""GHP-MM08 passive serial/MQTT monitor v2.6.1.
+
+No serial writes. Correlations are exploratory, not sensor identities.
+"""
 import json
 import logging
 import struct
@@ -10,45 +13,47 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = "2.6.0"
-SERIAL_PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
-BAUDRATE = 9600
-MQTT_HOST, MQTT_PORT = "core-mosquitto", 1883
-MQTT_USER, MQTT_PASSWORD = "", ""
+VERSION = "2.6.1"
+PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
+BAUD = 9600
+MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = "core-mosquitto", 1883, "", ""
 READ_DELAY = 0.01
 REQUEST_TIMEOUT = 10.0
-STATS_INTERVAL = 60.0
 MAX_BUFFER = 8192
 MAX_PENDING = 32
-CORRELATION_WINDOW = 2.0
-MAX_EVENTS = 100
-MAX_PAIRS = 500
+REPORT_INTERVAL = 60.0
+WINDOW = 2.0
 MIN_MATCHES = 20
-DEVICE_ADDRESSES = (0xF0, 0xFB, 0xE0)
+MIN_MATCH_RATE = 50.0
+MAX_PAIRS = 500
+MAX_EVENTS = 100
+SEQUENCE_LENGTH = 30
+DEVICES = (0xF0, 0xFB, 0xE0)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 log = logging.getLogger("GHP-MM08")
 try:
-    with open("/data/options.json", encoding="utf-8") as f:
-        opts = json.load(f)
+    with open("/data/options.json", encoding="utf-8") as fh:
+        opts = json.load(fh)
     MQTT_HOST = opts.get("mqtt_host", MQTT_HOST)
     MQTT_PORT = int(opts.get("mqtt_port", MQTT_PORT))
     MQTT_USER = opts.get("mqtt_user", "")
     MQTT_PASSWORD = opts.get("mqtt_password", "")
     log.info("Настройки MQTT загружены")
 except (OSError, ValueError, TypeError) as exc:
-    log.warning("Настройки по умолчанию: %s", exc)
+    log.warning("Настройки MQTT по умолчанию: %s", exc)
 
 rx = bytearray()
 pending = deque()
 last_data = {}
 blocks = {0xFB: {}, 0xE0: {}}
-change_counts = defaultdict(int)
 events = {0xFB: deque(maxlen=MAX_EVENTS), 0xE0: deque(maxlen=MAX_EVENTS)}
+change_counts = defaultdict(int)
+sequences = defaultdict(lambda: deque(maxlen=SEQUENCE_LENGTH))
 pairs = {}
-request_stats = defaultdict(lambda: {"requests": 0, "responses": 0, "exceptions": 0, "timeouts": 0})
+requests = defaultdict(lambda: dict(requests=0, responses=0, exceptions=0, timeouts=0))
 stats = defaultdict(int)
-device_stats = defaultdict(lambda: {"frames": 0, "bytes": 0})
+dev_stats = defaultdict(lambda: dict(frames=0, bytes=0))
 mqtt_client = None
 mqtt_connected = False
 mqtt_lock = threading.Lock()
@@ -58,8 +63,8 @@ last_report = started
 
 def crc16(data):
     crc = 0xFFFF
-    for b in data:
-        crc ^= b
+    for byte in data:
+        crc ^= byte
         for _ in range(8):
             crc = ((crc >> 1) ^ 0xA001) if crc & 1 else crc >> 1
     return crc & 0xFFFF
@@ -123,21 +128,22 @@ def process_register(func, addr, values):
     key = (func, addr)
     publish(func, addr, values)
     with mqtt_lock:
-        previous = last_data.get(key)
+        old = last_data.get(key)
         last_data[key] = values
-    if previous is None:
+    if old is None:
         log.info("NEW FUNC=%s ADDR=%s DATA=%s", func, addr, values)
-    elif previous != values:
-        for i in range(max(len(previous), len(values))):
-            old = previous[i] if i < len(previous) else None
-            new = values[i] if i < len(values) else None
-            if old != new:
-                log.info("CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s", func, addr, i, old, new)
+    elif old != values:
+        for i in range(max(len(old), len(values))):
+            before = old[i] if i < len(old) else None
+            after = values[i] if i < len(values) else None
+            if before != after:
+                log.info("CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s",
+                         func, addr, i, before, after)
 
 
 def prune_events(now):
     for queue in events.values():
-        while queue and now - queue[0]["time"] > CORRELATION_WINDOW:
+        while queue and now - queue[0]["time"] > WINDOW:
             queue.popleft()
 
 
@@ -145,11 +151,12 @@ def record_change(slave, addr, index, old, new):
     now = time.monotonic()
     reg = (slave, addr, index)
     change_counts[reg] += 1
-    event = {"slave": slave, "addr": addr, "index": index, "old": old,
-             "new": new, "time": now, "matched": set()}
+    sequences[reg].append((old, new))
+    event = dict(slave=slave, addr=addr, index=index, old=old, new=new,
+                 time=now, matched=set())
     prune_events(now)
-    other_slave = 0xE0 if slave == 0xFB else 0xFB
-    for other in events[other_slave]:
+    opposite = 0xE0 if slave == 0xFB else 0xFB
+    for other in events[opposite]:
         if old != other["old"] or new != other["new"]:
             continue
         fb, e0 = (event, other) if slave == 0xFB else (other, event)
@@ -158,29 +165,22 @@ def record_change(slave, addr, index, old, new):
             continue
         if key not in pairs and len(pairs) >= MAX_PAIRS:
             continue
-        signed_delay = e0["time"] - fb["time"]
-        if abs(signed_delay) > CORRELATION_WINDOW:
+        delay = e0["time"] - fb["time"]
+        if abs(delay) > WINDOW:
             continue
         event["matched"].add(key)
         other["matched"].add(key)
         if key not in pairs:
-            pairs[key] = {"matches": 0, "delay_sum": 0.0, "fb_first": 0,
-                          "e0_first": 0, "same_time": 0, "last": now,
-                          "sequence": deque(maxlen=100)}
-        p = pairs[key]
-        p["matches"] += 1
-        p["delay_sum"] += signed_delay
-        p["last"] = now
-        p["sequence"].append((old, new, signed_delay))
-        if signed_delay > 0:
-            p["fb_first"] += 1
-        elif signed_delay < 0:
-            p["e0_first"] += 1
-        else:
-            p["same_time"] += 1
-        if p["matches"] == MIN_MATCHES:
-            log.info("CORRELATION CANDIDATE FB=%s/%s E0=%s/%s MATCHES=%s",
-                     *key, p["matches"])
+            pairs[key] = dict(matches=0, delay_sum=0.0, fb_first=0, e0_first=0,
+                              transitions=deque(maxlen=SEQUENCE_LENGTH))
+        pair = pairs[key]
+        pair["matches"] += 1
+        pair["delay_sum"] += delay
+        pair["transitions"].append((old, new))
+        if delay > 0:
+            pair["fb_first"] += 1
+        elif delay < 0:
+            pair["e0_first"] += 1
     events[slave].append(event)
 
 
@@ -188,36 +188,35 @@ def analyze_block(slave, addr, values):
     key = (addr, len(values))
     entry = blocks[slave].get(key)
     if entry is None:
-        blocks[slave][key] = {"data": values, "frames": 1, "changes": 0}
+        blocks[slave][key] = dict(data=values, frames=1, changes=0)
         log.info("NEW %02X BLOCK ADDR=%s COUNT=%s", slave, addr, len(values))
         return
     entry["frames"] += 1
-    old_values = entry["data"]
-    if old_values == values:
+    old = entry["data"]
+    if old == values:
         return
     entry["changes"] += 1
     entry["data"] = values
-    for index, (old, new) in enumerate(zip(old_values, values)):
-        if old != new:
-            record_change(slave, addr, index, old, new)
+    for i, (before, after) in enumerate(zip(old, values)):
+        if before != after:
+            record_change(slave, addr, i, before, after)
 
 
 def expire_requests():
     now = time.monotonic()
     while pending and now - pending[0]["time"] > REQUEST_TIMEOUT:
         req = pending.popleft()
-        request_stats[req["addr"]]["timeouts"] += 1
+        requests[req["addr"]]["timeouts"] += 1
 
 
 def add_request(slave, addr, count):
     expire_requests()
     if len(pending) >= MAX_PENDING:
         req = pending.popleft()
-        request_stats[req["addr"]]["timeouts"] += 1
+        requests[req["addr"]]["timeouts"] += 1
         stats["queue_overflows"] += 1
-    pending.append({"slave": slave, "addr": addr, "count": count,
-                    "time": time.monotonic()})
-    request_stats[addr]["requests"] += 1
+    pending.append(dict(slave=slave, addr=addr, count=count, time=time.monotonic()))
+    requests[addr]["requests"] += 1
 
 
 def handle_response(packet):
@@ -225,8 +224,8 @@ def handle_response(packet):
     count = packet[2] // 2
     values = struct.unpack(f">{count}h", packet[3:-2])
     expire_requests()
-    index = next((i for i, r in enumerate(pending)
-                  if r["slave"] == slave and r["count"] == count), None)
+    index = next((i for i, req in enumerate(pending)
+                  if req["slave"] == slave and req["count"] == count), None)
     if index is None:
         stats["unmatched"] += 1
         if stats["unmatched"] <= 5 or stats["unmatched"] % 50 == 0:
@@ -234,7 +233,7 @@ def handle_response(packet):
         return
     req = pending[index]
     del pending[index]
-    request_stats[req["addr"]]["responses"] += 1
+    requests[req["addr"]]["responses"] += 1
     if slave == 0xF0:
         process_register(3, req["addr"], values)
 
@@ -242,19 +241,19 @@ def handle_response(packet):
 def handle_exception(packet):
     slave = packet[0]
     expire_requests()
-    index = next((i for i, r in enumerate(pending) if r["slave"] == slave), None)
+    index = next((i for i, req in enumerate(pending) if req["slave"] == slave), None)
     if index is None:
         stats["unmatched_exceptions"] += 1
         return
     req = pending[index]
     del pending[index]
-    request_stats[req["addr"]]["exceptions"] += 1
+    requests[req["addr"]]["exceptions"] += 1
 
 
 def identify_frame(buf):
     if len(buf) < 2:
         return "wait", 0, None
-    if buf[0] not in DEVICE_ADDRESSES:
+    if buf[0] not in DEVICES:
         return "invalid", 1, None
     func = buf[1]
     if func == 0x83:
@@ -268,10 +267,10 @@ def identify_frame(buf):
             addr, count = struct.unpack(">HH", buf[2:6])
             if 1 <= count <= 125:
                 return "valid", 8, f"request{func:02X}"
-        count_bytes = buf[2]
-        if not 0 < count_bytes <= 250 or count_bytes % 2:
+        byte_count = buf[2]
+        if not 0 < byte_count <= 250 or byte_count % 2:
             return "invalid", 1, None
-        size = count_bytes + 5
+        size = byte_count + 5
         if len(buf) < size:
             return "wait", 0, None
         return ("valid", size, f"response{func:02X}") if crc_ok(buf[:size]) else ("invalid", 1, None)
@@ -280,10 +279,10 @@ def identify_frame(buf):
             return "wait", 0, None
         if len(buf) >= 8 and crc_ok(buf[:8]):
             return "valid", 8, "ack16"
-        count_bytes = buf[6]
-        if not 0 < count_bytes <= 250 or count_bytes % 2:
+        byte_count = buf[6]
+        if not 0 < byte_count <= 250 or byte_count % 2:
             return "invalid", 1, None
-        size = count_bytes + 9
+        size = byte_count + 9
         if len(buf) < size:
             return "wait", 0, None
         return ("valid", size, "write16") if crc_ok(buf[:size]) else ("invalid", 1, None)
@@ -295,34 +294,34 @@ def decode_buffer(buf):
         expire_requests()
         if len(buf) < 2:
             return
-        pos = next((i for i, b in enumerate(buf) if b in DEVICE_ADDRESSES), -1)
+        pos = next((i for i, byte in enumerate(buf) if byte in DEVICES), -1)
         if pos < 0:
-            stats["discarded_bytes"] += len(buf)
+            stats["discarded"] += len(buf)
             buf.clear()
             return
         if pos:
-            stats["discarded_bytes"] += pos
+            stats["discarded"] += pos
             del buf[:pos]
         status, size, kind = identify_frame(buf)
         if status == "wait":
             return
         if status == "invalid":
-            stats["invalid_frames"] += 1
-            stats["discarded_bytes"] += 1
+            stats["invalid"] += 1
+            stats["discarded"] += 1
             del buf[0]
             continue
         packet = bytes(buf[:size])
         slave = packet[0]
-        stats["valid_frames"] += 1
-        device_stats[slave]["frames"] += 1
-        device_stats[slave]["bytes"] += size
+        stats["valid"] += 1
+        dev_stats[slave]["frames"] += 1
+        dev_stats[slave]["bytes"] += size
         if kind == "write16":
             addr = struct.unpack(">H", packet[2:4])[0]
             count = packet[6] // 2
             values = struct.unpack(f">{count}h", packet[7:-2])
             if slave == 0xF0:
                 process_register(10, addr, values)
-            elif slave in (0xFB, 0xE0):
+            else:
                 analyze_block(slave, addr, values)
         elif kind == "request03" and slave == 0xF0:
             addr, count = struct.unpack(">HH", packet[2:6])
@@ -334,41 +333,68 @@ def decode_buffer(buf):
         del buf[:size]
 
 
+def sequence_score(key):
+    """Order agreement of matched transitions against recent raw sequences.
+
+    This is a diagnostic heuristic, not a statistical confidence level.
+    """
+    fb_addr, fb_index, e0_addr, e0_index = key
+    fb_seq = list(sequences[(0xFB, fb_addr, fb_index)])
+    e0_seq = list(sequences[(0xE0, e0_addr, e0_index)])
+    matched = list(pairs[key]["transitions"])
+    if not matched or not fb_seq or not e0_seq:
+        return 0.0
+    # Longest ordered prefix of matched transitions present as subsequence
+    # in each register's recent transition history.
+    def ordered_count(sequence, patterns):
+        pos = 0
+        for transition in sequence:
+            if pos < len(patterns) and transition == patterns[pos]:
+                pos += 1
+        return pos
+    return 100.0 * min(ordered_count(fb_seq, matched),
+                       ordered_count(e0_seq, matched)) / len(matched)
+
+
 def print_statistics():
     global last_report
     now = time.monotonic()
-    if now - last_report < STATS_INTERVAL:
+    if now - last_report < REPORT_INTERVAL:
         return
     last_report = now
     expire_requests()
     log.info("=" * 60)
     log.info("GHP-MM08 REGISTER MAP v%s UPTIME=%ds", VERSION, int(now - started))
     log.info("SERIAL RX=%s VALID=%s INVALID=%s DISCARDED=%s OVERFLOWS=%s ERRORS=%s",
-             stats["rx_bytes"], stats["valid_frames"], stats["invalid_frames"],
-             stats["discarded_bytes"], stats["buffer_overflows"], stats["serial_errors"])
-    for slave in DEVICE_ADDRESSES:
-        d = device_stats[slave]
+             stats["rx_bytes"], stats["valid"], stats["invalid"],
+             stats["discarded"], stats["overflows"], stats["serial_errors"])
+    for slave in DEVICES:
+        d = dev_stats[slave]
         log.info("DEVICE=%02X FRAMES=%s BYTES=%s", slave, d["frames"], d["bytes"])
-    for addr, s in sorted(request_stats.items()):
+    for addr, s in sorted(requests.items()):
         log.info("FUNC03 ADDR=%s REQUESTS=%s RESPONSES=%s EXCEPTIONS=%s TIMEOUTS=%s",
                  addr, s["requests"], s["responses"], s["exceptions"], s["timeouts"])
     log.info("UNMATCHED_RESPONSES=%s", stats["unmatched"])
     log.info("REGISTER CORRELATION MAP")
-    for key, p in sorted(pairs.items(), key=lambda kv: kv[1]["matches"], reverse=True)[:20]:
+    ranked = sorted(pairs.items(), key=lambda item: item[1]["matches"], reverse=True)
+    for key, pair in ranked[:20]:
         fb_addr, fb_index, e0_addr, e0_index = key
-        n = p["matches"]
+        n = pair["matches"]
         fb_n = change_counts[(0xFB, fb_addr, fb_index)]
         e0_n = change_counts[(0xE0, e0_addr, e0_index)]
-        fb_rate = 100 * n / fb_n if fb_n else 0
-        e0_rate = 100 * n / e0_n if e0_n else 0
-        avg = p["delay_sum"] / n
-        direction = "FB_FIRST" if p["fb_first"] > p["e0_first"] else (
-            "E0_FIRST" if p["e0_first"] > p["fb_first"] else "MIXED")
+        fb_rate = 100 * n / fb_n if fb_n else 0.0
+        e0_rate = 100 * n / e0_n if e0_n else 0.0
+        delay = pair["delay_sum"] / n
+        direction = ("FB_FIRST" if pair["fb_first"] > pair["e0_first"] else
+                     "E0_FIRST" if pair["e0_first"] > pair["fb_first"] else "MIXED")
+        status = ("CANDIDATE" if n >= MIN_MATCHES and
+                  fb_rate >= MIN_MATCH_RATE and e0_rate >= MIN_MATCH_RATE
+                  else "OBSERVING")
         log.info("FB=%s/%s E0=%s/%s MATCHES=%s FB_CHANGES=%s E0_CHANGES=%s "
-                 "FB_RATE=%.1f%% E0_RATE=%.1f%% SIGNED_DELAY=%+.3fs DIRECTION=%s STATUS=%s",
+                 "FB_RATE=%.1f%% E0_RATE=%.1f%% SIGNED_DELAY=%+.3fs "
+                 "DIRECTION=%s SEQUENCE_SCORE=%.1f%% STATUS=%s",
                  fb_addr, fb_index, e0_addr, e0_index, n, fb_n, e0_n,
-                 fb_rate, e0_rate, avg, direction,
-                 "CANDIDATE" if n >= MIN_MATCHES else "OBSERVING")
+                 fb_rate, e0_rate, delay, direction, sequence_score(key), status)
     with mqtt_lock:
         connected = mqtt_connected
     log.info("MQTT CONNECTED=%s PUBLISH_ERRORS=%s", connected, stats["mqtt_errors"])
@@ -378,11 +404,11 @@ def print_statistics():
 def open_serial():
     while True:
         try:
-            ser = serial.Serial(port=SERIAL_PORT, baudrate=BAUDRATE,
+            ser = serial.Serial(port=PORT, baudrate=BAUD,
                                 bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
                                 stopbits=serial.STOPBITS_ONE, timeout=0)
             ser.reset_input_buffer()
-            log.info("Serial port opened: %s", SERIAL_PORT)
+            log.info("Serial port opened: %s", PORT)
             return ser
         except (serial.SerialException, OSError) as exc:
             log.error("Serial open: %s; retry in 5s", exc)
@@ -403,7 +429,7 @@ def main():
                     rx.extend(data)
                     decode_buffer(rx)
                     if len(rx) > MAX_BUFFER:
-                        stats["buffer_overflows"] += 1
+                        stats["overflows"] += 1
                         rx.clear()
                         pending.clear()
                         log.warning("Serial buffer overflow: reset")
