@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive serial/MQTT monitor v2.6.3. Never writes to serial."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.4. Never writes to serial."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.3'
+VERSION = '2.6.4'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -23,7 +23,12 @@ WATCH_PAIRS = ((0, 8, 8000, 5), (0, 7, 8000, 6), (0, 11, 8016, 15),
 F0_WATCH = ((10, 300), (10, 316), (10, 332), (10, 1000), (3, 2000))
 F0_CROSS_REGS = ((10, 316, 4), (10, 332, 4), (10, 316, 8), (10, 316, 7))
 CROSS_WINDOW = 2.0
+CROSS_WINDOWS = (.25, .5, 1., 2.)
 MAX_CROSS_KEYS = 100
+MAX_CROSS_HISTORY = 300
+PERIOD_SAMPLES = 100
+WATCH_REMOTE = {(0xFB, a, i) for a, i, b, j in WATCH_PAIRS} | \
+               {(0xE0, b, j) for a, i, b, j in WATCH_PAIRS}
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
 log = logging.getLogger('GHP-MM08')
@@ -55,10 +60,12 @@ started = time.monotonic()
 last_report = started
 f0_changes = defaultdict(int)
 f0_recent = deque(maxlen=100)
-# Cross-device associations use temporal proximity only, not value equality.
-cross_events = deque(maxlen=300)
+cross_events = deque(maxlen=MAX_CROSS_HISTORY)
 cross_stats = defaultdict(lambda: dict(matches=0, delay_sum=0., min_delay=None,
-                                       max_delay=None, same_direction=0))
+                                       max_delay=None, same_direction=0, same_delta=0,
+                                       windows=[0] * len(CROSS_WINDOWS)))
+frame_last = {}
+frame_periods = defaultdict(lambda: deque(maxlen=PERIOD_SAMPLES))
 
 
 def crc16(data):
@@ -125,18 +132,17 @@ def setup_mqtt():
 
 
 def cross_change(device, reg, old, new, now):
-    """Exploratory time associations with one-to-one matching per register pair."""
+    """Temporal associations only. Not proof of equal physical quantities."""
     while cross_events and now - cross_events[0]['time'] > CROSS_WINDOW:
         cross_events.popleft()
     item = dict(device=device, reg=reg, old=old, new=new, time=now, used=set())
     for other in cross_events:
         if other['device'] == device:
             continue
-        # Restrict F0 associations to the four watched F0 registers.
         f0 = item if device == 0xF0 else other if other['device'] == 0xF0 else None
-        remote = other if f0 is item else item
         if f0 is None or f0['reg'] not in F0_CROSS_REGS:
             continue
+        remote = other if f0 is item else item
         remote_key = (remote['device'], *remote['reg'])
         key = (f0['reg'], remote_key)
         if key not in cross_stats and len(cross_stats) >= MAX_CROSS_KEYS:
@@ -153,8 +159,15 @@ def cross_change(device, reg, old, new, now):
         entry['delay_sum'] += delta
         entry['min_delay'] = delta if entry['min_delay'] is None else min(entry['min_delay'], delta)
         entry['max_delay'] = delta if entry['max_delay'] is None else max(entry['max_delay'], delta)
-        if (new > old) == (other['new'] > other['old']):
+        f0_delta = f0['new'] - f0['old']
+        remote_delta = remote['new'] - remote['old']
+        if (f0_delta > 0) == (remote_delta > 0):
             entry['same_direction'] += 1
+        if f0_delta == remote_delta:
+            entry['same_delta'] += 1
+        for i, width in enumerate(CROSS_WINDOWS):
+            if abs(delta) <= width:
+                entry['windows'][i] += 1
     cross_events.append(item)
 
 
@@ -171,8 +184,7 @@ def process_register(func, addr, values):
             before = old[i] if i < len(old) else None
             after = values[i] if i < len(values) else None
             if before != after:
-                log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s',
-                         func, addr, i, before, after)
+                log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s', func, addr, i, before, after)
                 if key in F0_WATCH:
                     now = time.monotonic()
                     f0_changes[(func, addr, i)] += 1
@@ -192,8 +204,7 @@ def record_change(slave, addr, index, old, new):
     reg = (slave, addr, index)
     change_counts[reg] += 1
     sequences[reg].append((old, new))
-    event = dict(slave=slave, addr=addr, index=index, old=old, new=new,
-                 time=now, matched=set())
+    event = dict(slave=slave, addr=addr, index=index, old=old, new=new, time=now, matched=set())
     prune_events(now)
     opposite = 0xE0 if slave == 0xFB else 0xFB
     for other in events[opposite]:
@@ -227,8 +238,7 @@ def record_change(slave, addr, index, old, new):
         elif delay < 0:
             pair['e0_first'] += 1
     events[slave].append(event)
-    if (slave, addr, index) in { (0xFB, k[0], k[1]) for k in WATCH_PAIRS } | \
-       { (0xE0, k[2], k[3]) for k in WATCH_PAIRS }:
+    if reg in WATCH_REMOTE:
         cross_change(slave, (addr, index), old, new, now)
 
 
@@ -363,6 +373,12 @@ def decode_buffer(buf):
         stats['valid'] += 1
         dev_stats[slave]['frames'] += 1
         dev_stats[slave]['bytes'] += size
+        # Arrival times are when a complete frame was decoded, not wire-start timestamps.
+        now = time.monotonic()
+        frame_key = (slave, kind)
+        if frame_key in frame_last:
+            frame_periods[frame_key].append(now - frame_last[frame_key])
+        frame_last[frame_key] = now
         if kind == 'write16':
             addr = struct.unpack('>H', packet[2:4])[0]
             count = packet[6] // 2
@@ -423,6 +439,11 @@ def print_statistics():
         log.info('FUNC03 ADDR=%s REQUESTS=%s RESPONSES=%s EXCEPTIONS=%s TIMEOUTS=%s',
                  addr, s['requests'], s['responses'], s['exceptions'], s['timeouts'])
     log.info('UNMATCHED_RESPONSES=%s', stats['unmatched'])
+    log.info('FRAME PERIODICITY (last %s intervals per device/function)', PERIOD_SAMPLES)
+    for (slave, kind), periods in sorted(frame_periods.items()):
+        if periods:
+            log.info('DEVICE=%02X KIND=%s PERIOD_N=%s MIN=%.3fs AVG=%.3fs MAX=%.3fs',
+                     slave, kind, len(periods), min(periods), sum(periods)/len(periods), max(periods))
     log.info('REGISTER CORRELATION MAP')
     for key, pair in sorted(pairs.items(), key=lambda item: item[1]['matches'], reverse=True)[:20]:
         a, i, b, j = key
@@ -464,11 +485,13 @@ def print_statistics():
     for key, entry in sorted(cross_stats.items(), key=lambda row: row[1]['matches'], reverse=True)[:12]:
         f0, remote = key
         n = entry['matches']
+        windows = '/'.join(str(x) for x in entry['windows'])
         log.info('F0=%s/%s/%s OTHER=%02X/%s/%s TIME_NEAR=%s '
-                 'SAME_DIRECTION=%.1f%% DELAY_MIN=%+.3fs DELAY_AVG=%+.3fs DELAY_MAX=%+.3fs',
-                 *f0, remote[0], remote[1], remote[2], n,
-                 100*entry['same_direction']/n, entry['min_delay'],
-                 entry['delay_sum']/n, entry['max_delay'])
+                 'WINDOW_COUNTS_025_050_100_200=%s SAME_DIRECTION=%.1f%% SAME_DELTA=%.1f%% '
+                 'DELAY_MIN=%+.3fs DELAY_AVG=%+.3fs DELAY_MAX=%+.3fs',
+                 *f0, remote[0], remote[1], remote[2], n, windows,
+                 100*entry['same_direction']/n, 100*entry['same_delta']/n,
+                 entry['min_delay'], entry['delay_sum']/n, entry['max_delay'])
     with mqtt_lock:
         connected = mqtt_connected
     log.info('MQTT CONNECTED=%s PUBLISH_ERRORS=%s', connected, stats['mqtt_errors'])
