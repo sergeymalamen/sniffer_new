@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.4. Never writes to serial."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.5. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.4'
+VERSION = '2.6.5'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -22,13 +22,15 @@ WATCH_PAIRS = ((0, 8, 8000, 5), (0, 7, 8000, 6), (0, 11, 8016, 15),
                (0, 10, 8000, 3), (16, 5, 8000, 0))
 F0_WATCH = ((10, 300), (10, 316), (10, 332), (10, 1000), (3, 2000))
 F0_CROSS_REGS = ((10, 316, 4), (10, 332, 4), (10, 316, 8), (10, 316, 7))
-CROSS_WINDOW = 2.0
-CROSS_WINDOWS = (.25, .5, 1., 2.)
-MAX_CROSS_KEYS = 100
-MAX_CROSS_HISTORY = 300
-PERIOD_SAMPLES = 100
+CROSS_WINDOW, CROSS_WINDOWS = 2., (.25, .5, 1., 2.)
+MAX_CROSS_KEYS, MAX_CROSS_HISTORY, PERIOD_SAMPLES = 100, 300, 100
 WATCH_REMOTE = {(0xFB, a, i) for a, i, b, j in WATCH_PAIRS} | \
                {(0xE0, b, j) for a, i, b, j in WATCH_PAIRS}
+# Focused comparison: F0 function 10, address 316, index 7 vs E0 8000/5.
+FOCUS_F0 = (10, 316, 7)
+FOCUS_E0 = (8000, 5)
+FOCUS_HISTORY = 120
+FOCUS_WINDOWS = (.5, 1., 1.5, 2.)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
 log = logging.getLogger('GHP-MM08')
@@ -66,6 +68,10 @@ cross_stats = defaultdict(lambda: dict(matches=0, delay_sum=0., min_delay=None,
                                        windows=[0] * len(CROSS_WINDOWS)))
 frame_last = {}
 frame_periods = defaultdict(lambda: deque(maxlen=PERIOD_SAMPLES))
+focus_f0 = deque(maxlen=FOCUS_HISTORY)
+focus_e0 = deque(maxlen=FOCUS_HISTORY)
+focus_f0_total = 0
+focus_e0_total = 0
 
 
 def crc16(data):
@@ -132,7 +138,7 @@ def setup_mqtt():
 
 
 def cross_change(device, reg, old, new, now):
-    """Temporal associations only. Not proof of equal physical quantities."""
+    """Temporal proximity, not evidence of identical physical quantities."""
     while cross_events and now - cross_events[0]['time'] > CROSS_WINDOW:
         cross_events.popleft()
     item = dict(device=device, reg=reg, old=old, new=new, time=now, used=set())
@@ -159,8 +165,7 @@ def cross_change(device, reg, old, new, now):
         entry['delay_sum'] += delta
         entry['min_delay'] = delta if entry['min_delay'] is None else min(entry['min_delay'], delta)
         entry['max_delay'] = delta if entry['max_delay'] is None else max(entry['max_delay'], delta)
-        f0_delta = f0['new'] - f0['old']
-        remote_delta = remote['new'] - remote['old']
+        f0_delta, remote_delta = f0['new'] - f0['old'], remote['new'] - remote['old']
         if (f0_delta > 0) == (remote_delta > 0):
             entry['same_direction'] += 1
         if f0_delta == remote_delta:
@@ -172,6 +177,7 @@ def cross_change(device, reg, old, new, now):
 
 
 def process_register(func, addr, values):
+    global focus_f0_total
     key = (func, addr)
     publish(func, addr, values)
     with mqtt_lock:
@@ -191,6 +197,9 @@ def process_register(func, addr, values):
                     f0_recent.append((now, func, addr, i, before, after))
                     if (func, addr, i) in F0_CROSS_REGS and before is not None and after is not None:
                         cross_change(0xF0, (func, addr, i), before, after, now)
+                        if (func, addr, i) == FOCUS_F0:
+                            focus_f0_total += 1
+                            focus_f0.append((now, before, after))
 
 
 def prune_events(now):
@@ -200,6 +209,7 @@ def prune_events(now):
 
 
 def record_change(slave, addr, index, old, new):
+    global focus_e0_total
     now = time.monotonic()
     reg = (slave, addr, index)
     change_counts[reg] += 1
@@ -240,6 +250,9 @@ def record_change(slave, addr, index, old, new):
     events[slave].append(event)
     if reg in WATCH_REMOTE:
         cross_change(slave, (addr, index), old, new, now)
+    if slave == 0xE0 and (addr, index) == FOCUS_E0:
+        focus_e0_total += 1
+        focus_e0.append((now, old, new))
 
 
 def analyze_block(slave, addr, values):
@@ -373,7 +386,6 @@ def decode_buffer(buf):
         stats['valid'] += 1
         dev_stats[slave]['frames'] += 1
         dev_stats[slave]['bytes'] += size
-        # Arrival times are when a complete frame was decoded, not wire-start timestamps.
         now = time.monotonic()
         frame_key = (slave, kind)
         if frame_key in frame_last:
@@ -398,16 +410,16 @@ def decode_buffer(buf):
 
 
 def sequence_score(key):
-    fb_addr, fb_index, e0_addr, e0_index = key
-    fb_seq = list(sequences[(0xFB, fb_addr, fb_index)])
-    e0_seq = list(sequences[(0xE0, e0_addr, e0_index)])
+    a, i, b, j = key
+    fb_seq = list(sequences[(0xFB, a, i)])
+    e0_seq = list(sequences[(0xE0, b, j)])
     if not fb_seq or not e0_seq:
         return 0.
     prev = [0] * (len(e0_seq) + 1)
-    for a in fb_seq:
+    for x in fb_seq:
         curr = [0]
-        for j, b in enumerate(e0_seq, 1):
-            curr.append(prev[j-1]+1 if a == b else max(prev[j], curr[-1]))
+        for j, y in enumerate(e0_seq, 1):
+            curr.append(prev[j-1]+1 if x == y else max(prev[j], curr[-1]))
         prev = curr
     return 100. * prev[-1] / max(len(fb_seq), len(e0_seq))
 
@@ -418,6 +430,48 @@ def current_value(slave, addr, index):
     if not candidates:
         return 'N/A'
     return str(max(candidates, key=lambda row: row[1]['frames'])[1]['data'][index])
+
+
+def focus_analysis():
+    """One-to-one chronological matching of focused transitions, not all cross pairs.
+
+    The selected delay window is still vulnerable to periodic polling; results
+    are exploratory. We do not fit a scale from only a handful of samples.
+    """
+    f0 = list(focus_f0)
+    e0 = list(focus_e0)
+    f0_value = last_data.get((FOCUS_F0[0], FOCUS_F0[1]))
+    f0_value = f0_value[FOCUS_F0[2]] if f0_value and len(f0_value) > FOCUS_F0[2] else 'N/A'
+    e0_value = current_value(0xE0, *FOCUS_E0)
+    log.info('FOCUSED F0/E0 ANALYSIS F0=10/316/7 VALUE=%s E0=8000/5 VALUE=%s '
+             'F0_CHANGES=%s E0_CHANGES=%s HISTORY=%s/%s',
+             f0_value, e0_value, focus_f0_total, focus_e0_total, len(f0), len(e0))
+    for width in FOCUS_WINDOWS:
+        used = set()
+        matches = []
+        for t, old, new in f0:
+            candidates = [(abs(te-t), idx, te, oe, ne) for idx, (te, oe, ne) in enumerate(e0)
+                          if idx not in used and abs(te-t) <= width]
+            if not candidates:
+                continue
+            _, idx, te, oe, ne = min(candidates)
+            used.add(idx)
+            matches.append((te-t, old, new, oe, ne))
+        n = len(matches)
+        direction = sum((new > old) == (ne > oe) for _, old, new, oe, ne in matches)
+        same_delta = sum(new-old == ne-oe for _, old, new, oe, ne in matches)
+        log.info('FOCUS WINDOW=%.2fs MATCHES=%s F0_COVERAGE=%.1f%% E0_COVERAGE=%.1f%% '
+                 'SAME_DIRECTION=%.1f%% SAME_DELTA=%.1f%% AVG_DELAY=%s',
+                 width, n, 100*n/len(f0) if f0 else 0., 100*n/len(e0) if e0 else 0.,
+                 100*direction/n if n else 0., 100*same_delta/n if n else 0.,
+                 f'{sum(x[0] for x in matches)/n:+.3f}s' if n else 'N/A')
+        if width == 2. and matches:
+            examples = ','.join(f'F0:{old}->{new}/E0:{oe}->{ne}@{delay:+.3f}s'
+                                for delay, old, new, oe, ne in matches[-3:])
+            log.info('FOCUS TRANSITIONS %s', examples)
+    # Compare observed current values without claiming an established scale.
+    if isinstance(f0_value, int) and e0_value != 'N/A':
+        log.info('FOCUS CURRENT OFFSET E0_MINUS_F0=%s', int(e0_value)-f0_value)
 
 
 def print_statistics():
@@ -492,6 +546,7 @@ def print_statistics():
                  *f0, remote[0], remote[1], remote[2], n, windows,
                  100*entry['same_direction']/n, 100*entry['same_delta']/n,
                  entry['min_delay'], entry['delay_sum']/n, entry['max_delay'])
+    focus_analysis()
     with mqtt_lock:
         connected = mqtt_connected
     log.info('MQTT CONNECTED=%s PUBLISH_ERRORS=%s', connected, stats['mqtt_errors'])
