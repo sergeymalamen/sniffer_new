@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive serial/MQTT monitor v2.6.1.
-
-No serial writes. Correlations are exploratory, not sensor identities.
-"""
+"""GHP-MM08 passive serial/MQTT monitor v2.6.2. No serial writes."""
 import json
 import logging
 import struct
@@ -13,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = "2.6.1"
+VERSION = "2.6.2"
 PORT = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = "core-mosquitto", 1883, "", ""
@@ -29,6 +26,11 @@ MAX_PAIRS = 500
 MAX_EVENTS = 100
 SEQUENCE_LENGTH = 30
 DEVICES = (0xF0, 0xFB, 0xE0)
+# Only these five FB/E0 pairs get verbose transition diagnostics.
+WATCH_PAIRS = ((0, 8, 8000, 5), (0, 7, 8000, 6),
+               (0, 11, 8016, 15), (0, 10, 8000, 3), (16, 5, 8000, 0))
+# F0 data is reported as a separate, exploratory observation, never as identity.
+F0_WATCH = ((10, 300), (10, 316), (10, 332), (10, 1000), (3, 2000))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 log = logging.getLogger("GHP-MM08")
@@ -59,6 +61,8 @@ mqtt_connected = False
 mqtt_lock = threading.Lock()
 started = time.monotonic()
 last_report = started
+f0_changes = defaultdict(int)
+f0_recent = deque(maxlen=30)
 
 
 def crc16(data):
@@ -139,6 +143,9 @@ def process_register(func, addr, values):
             if before != after:
                 log.info("CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s",
                          func, addr, i, before, after)
+                if key in F0_WATCH:
+                    f0_changes[(func, addr, i)] += 1
+                    f0_recent.append((time.monotonic(), func, addr, i, before, after))
 
 
 def prune_events(now):
@@ -172,11 +179,13 @@ def record_change(slave, addr, index, old, new):
         other["matched"].add(key)
         if key not in pairs:
             pairs[key] = dict(matches=0, delay_sum=0.0, fb_first=0, e0_first=0,
-                              transitions=deque(maxlen=SEQUENCE_LENGTH))
+                              transitions=deque(maxlen=SEQUENCE_LENGTH),
+                              matched_events=deque(maxlen=SEQUENCE_LENGTH))
         pair = pairs[key]
         pair["matches"] += 1
         pair["delay_sum"] += delay
         pair["transitions"].append((old, new))
+        pair["matched_events"].append((fb["time"], e0["time"], old, new))
         if delay > 0:
             pair["fb_first"] += 1
         elif delay < 0:
@@ -334,26 +343,27 @@ def decode_buffer(buf):
 
 
 def sequence_score(key):
-    """Order agreement of matched transitions against recent raw sequences.
+    """Coverage of *all* recent changes, not only preselected matching events.
 
-    This is a diagnostic heuristic, not a statistical confidence level.
+    Every transition in a register's recent sequence must have a distinct,
+    chronologically ordered partner in the other sequence. Matching pairs are
+    already selected by value and time in record_change. This score is a
+    diagnostic coverage metric, not proof of sensor identity.
     """
     fb_addr, fb_index, e0_addr, e0_index = key
     fb_seq = list(sequences[(0xFB, fb_addr, fb_index)])
     e0_seq = list(sequences[(0xE0, e0_addr, e0_index)])
-    matched = list(pairs[key]["transitions"])
-    if not matched or not fb_seq or not e0_seq:
+    if not fb_seq or not e0_seq:
         return 0.0
-    # Longest ordered prefix of matched transitions present as subsequence
-    # in each register's recent transition history.
-    def ordered_count(sequence, patterns):
-        pos = 0
-        for transition in sequence:
-            if pos < len(patterns) and transition == patterns[pos]:
-                pos += 1
-        return pos
-    return 100.0 * min(ordered_count(fb_seq, matched),
-                       ordered_count(e0_seq, matched)) / len(matched)
+    # LCS counts transitions in the same order, including unmatched changes.
+    # Repeated values are consumed at most once in each sequence.
+    prev = [0] * (len(e0_seq) + 1)
+    for a in fb_seq:
+        curr = [0]
+        for j, b in enumerate(e0_seq, 1):
+            curr.append(prev[j - 1] + 1 if a == b else max(prev[j], curr[-1]))
+        prev = curr
+    return 100.0 * prev[-1] / max(len(fb_seq), len(e0_seq))
 
 
 def print_statistics():
@@ -395,6 +405,21 @@ def print_statistics():
                  "DIRECTION=%s SEQUENCE_SCORE=%.1f%% STATUS=%s",
                  fb_addr, fb_index, e0_addr, e0_index, n, fb_n, e0_n,
                  fb_rate, e0_rate, delay, direction, sequence_score(key), status)
+    log.info("REGISTER PAIR ANALYSIS")
+    for key in WATCH_PAIRS:
+        pair = pairs.get(key)
+        if not pair:
+            log.info("FB=%s/%s E0=%s/%s NO_MATCHES", *key)
+            continue
+        sample = list(pair["matched_events"])[-3:]
+        transitions = [f"{old}->{new}@{e0_t-fb_t:+.3f}s"
+                       for fb_t, e0_t, old, new in sample]
+        log.info("FB=%s/%s E0=%s/%s MATCHES=%s VALUE_TRANSITIONS=%s "
+                 "SEQUENCE_COVERAGE=%.1f%%",
+                 *key, pair["matches"], ",".join(transitions), sequence_score(key))
+    log.info("F0 WATCH (changes observed, no cross-device identity inferred)")
+    for (func, addr, index), count in sorted(f0_changes.items()):
+        log.info("F0 FUNC=%s ADDR=%s REG=%s CHANGES=%s", func, addr, index, count)
     with mqtt_lock:
         connected = mqtt_connected
     log.info("MQTT CONNECTED=%s PUBLISH_ERRORS=%s", connected, stats["mqtt_errors"])
