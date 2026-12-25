@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.6. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.7. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.6'
+VERSION = '2.6.7'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -26,10 +26,16 @@ CROSS_WINDOW, CROSS_WINDOWS = 2., (.25, .5, 1., 2.)
 MAX_CROSS_KEYS, MAX_CROSS_HISTORY, PERIOD_SAMPLES = 100, 300, 100
 WATCH_REMOTE = {(0xFB, a, i) for a, i, b, j in WATCH_PAIRS} | \
                {(0xE0, b, j) for a, i, b, j in WATCH_PAIRS}
-FOCUS_F0 = (10, 316, 7)
-FOCUS_E0 = (8000, 5)
-FOCUS_HISTORY = 120
-FOCUS_WINDOWS = (.5, 1., 1.5, 2.)
+FOCUS_F0, FOCUS_E0 = (10, 316, 7), (8000, 5)
+FOCUS_HISTORY, FOCUS_WINDOWS = 120, (.5, 1., 1.5, 2.)
+# Names for the first three are provisional; do not use for safety controls.
+DIAG_REGISTERS = {
+    (0, 8): ('outlet_temperature', 10),
+    (0, 7): ('return_temperature', 10),
+    (0, 10): ('ambient_temperature', 10),
+    (0, 11): ('unknown_temperature', 10),
+    (16, 5): ('unknown_5', 1),
+}
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
 log = logging.getLogger('GHP-MM08')
@@ -67,10 +73,8 @@ cross_stats = defaultdict(lambda: dict(matches=0, delay_sum=0., min_delay=None,
                                        windows=[0] * len(CROSS_WINDOWS)))
 frame_last = {}
 frame_periods = defaultdict(lambda: deque(maxlen=PERIOD_SAMPLES))
-focus_f0 = deque(maxlen=FOCUS_HISTORY)
-focus_e0 = deque(maxlen=FOCUS_HISTORY)
-focus_f0_total = 0
-focus_e0_total = 0
+focus_f0, focus_e0 = deque(maxlen=FOCUS_HISTORY), deque(maxlen=FOCUS_HISTORY)
+focus_f0_total = focus_e0_total = 0
 
 
 def crc16(data):
@@ -86,20 +90,40 @@ def crc_ok(frame):
     return len(frame) >= 4 and int.from_bytes(frame[-2:], 'little') == crc16(frame[:-2])
 
 
-def publish(func, addr, values):
+def mqtt_publish(topic, value):
     with mqtt_lock:
         connected = mqtt_connected
     if not connected or mqtt_client is None:
         return
-    topic = f'GHP/{func}/240/{addr}'
     try:
-        info = mqtt_client.publish(topic, json.dumps(list(values)), qos=1, retain=True)
+        info = mqtt_client.publish(topic, json.dumps(value), qos=1, retain=True)
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             stats['mqtt_errors'] += 1
             log.error('MQTT publish %s rc=%s', topic, info.rc)
     except Exception as exc:
         stats['mqtt_errors'] += 1
         log.error('MQTT publish %s: %s', topic, exc)
+
+
+def publish(func, addr, values):
+    mqtt_publish(f'GHP/{func}/240/{addr}', list(values))
+
+
+def publish_diagnostic(addr, index, value):
+    spec = DIAG_REGISTERS.get((addr, index))
+    if spec is None:
+        return
+    name, divisor = spec
+    mqtt_publish(f'GHP/diagnostic/{name}', round(value / divisor, 3))
+
+
+def republish_diagnostics():
+    for (addr, index), (name, divisor) in DIAG_REGISTERS.items():
+        candidates = [(key, item) for key, item in blocks[0xFB].items()
+                      if key[0] == addr and index < len(item['data'])]
+        if candidates:
+            entry = max(candidates, key=lambda row: row[1]['frames'])[1]
+            publish_diagnostic(addr, index, entry['data'][index])
 
 
 def on_connect(client, userdata, flags, reason_code, properties):
@@ -111,6 +135,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
         log.info('MQTT: подключение установлено')
         for (func, addr), values in cached:
             publish(func, addr, values)
+        republish_diagnostics()
     else:
         log.error('MQTT: ошибка подключения %s', reason_code)
 
@@ -137,7 +162,6 @@ def setup_mqtt():
 
 
 def cross_change(device, reg, old, new, now):
-    """Temporal proximity only, not a proof of sensor identity."""
     while cross_events and now - cross_events[0]['time'] > CROSS_WINDOW:
         cross_events.popleft()
     item = dict(device=device, reg=reg, old=old, new=new, time=now, used=set())
@@ -148,8 +172,7 @@ def cross_change(device, reg, old, new, now):
         if f0 is None or f0['reg'] not in F0_CROSS_REGS:
             continue
         remote = other if f0 is item else item
-        remote_key = (remote['device'], *remote['reg'])
-        key = (f0['reg'], remote_key)
+        key = (f0['reg'], (remote['device'], *remote['reg']))
         if key not in cross_stats and len(cross_stats) >= MAX_CROSS_KEYS:
             continue
         if key in item['used'] or key in other['used']:
@@ -164,10 +187,10 @@ def cross_change(device, reg, old, new, now):
         entry['delay_sum'] += delta
         entry['min_delay'] = delta if entry['min_delay'] is None else min(entry['min_delay'], delta)
         entry['max_delay'] = delta if entry['max_delay'] is None else max(entry['max_delay'], delta)
-        f0_delta, remote_delta = f0['new'] - f0['old'], remote['new'] - remote['old']
-        if (f0_delta > 0) == (remote_delta > 0):
+        fd, rd = f0['new'] - f0['old'], remote['new'] - remote['old']
+        if (fd > 0) == (rd > 0):
             entry['same_direction'] += 1
-        if f0_delta == remote_delta:
+        if fd == rd:
             entry['same_delta'] += 1
         for i, width in enumerate(CROSS_WINDOWS):
             if abs(delta) <= width:
@@ -260,16 +283,20 @@ def analyze_block(slave, addr, values):
     if entry is None:
         blocks[slave][key] = dict(data=values, frames=1, changes=0)
         log.info('NEW %02X BLOCK ADDR=%s COUNT=%s', slave, addr, len(values))
-        return
-    entry['frames'] += 1
-    old = entry['data']
-    if old == values:
-        return
-    entry['changes'] += 1
-    entry['data'] = values
-    for i, (before, after) in enumerate(zip(old, values)):
-        if before != after:
-            record_change(slave, addr, i, before, after)
+    else:
+        entry['frames'] += 1
+        old = entry['data']
+        if old != values:
+            entry['changes'] += 1
+            entry['data'] = values
+            for i, (before, after) in enumerate(zip(old, values)):
+                if before != after:
+                    record_change(slave, addr, i, before, after)
+    # Publish current FB values on every frame, not only when a value changes.
+    if slave == 0xFB:
+        for (watch_addr, index), spec in DIAG_REGISTERS.items():
+            if addr == watch_addr and index < len(values):
+                publish_diagnostic(addr, index, values[index])
 
 
 def expire_requests():
@@ -432,7 +459,6 @@ def current_value(slave, addr, index):
 
 
 def focus_analysis():
-    """One-to-one matching of focused changes. Results remain exploratory."""
     f0, e0 = list(focus_f0), list(focus_e0)
     f0_values = last_data.get((FOCUS_F0[0], FOCUS_F0[1]))
     f0_value = f0_values[FOCUS_F0[2]] if f0_values and len(f0_values) > FOCUS_F0[2] else 'N/A'
@@ -467,7 +493,6 @@ def focus_analysis():
 
 
 def print_known_sensor_values():
-    """Values from previous author's YAML; names not independently verified."""
     sensors = (
         ('Ambient temperature', 10, 300, 2, 1, 'C'),
         ('Outlet temperature', 10, 300, 3, 1, 'C'),
