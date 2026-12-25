@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.8. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.9. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.8'
+VERSION = '2.6.9'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -75,11 +75,14 @@ frame_last = {}
 frame_periods = defaultdict(lambda: deque(maxlen=PERIOD_SAMPLES))
 focus_f0, focus_e0 = deque(maxlen=FOCUS_HISTORY), deque(maxlen=FOCUS_HISTORY)
 focus_f0_total = focus_e0_total = 0
-# Diagnostic-only control watch. Timestamps are local observation times.
+# Passive control trace: observations, never outgoing commands.
 CONTROL_BLOCKS = ((10, 1000), (3, 2000))
 control_last_change = {}
 control_events = deque(maxlen=40)
 control_pair_last = {}
+control_reads = defaultdict(int)
+control_writes = defaultdict(int)
+control_acks = defaultdict(int)
 
 
 def record_control_change(func, addr, index, before, after, now):
@@ -95,15 +98,14 @@ def record_control_change(func, addr, index, before, after, now):
         control_pair_last[index] = (now, before, after)
         other = control_pair_last.get(3 if index == 1 else 1)
         if other and other[1:] == (before, after):
-            delay = (control_pair_last[3][0] - control_pair_last[1][0])
+            delay = control_pair_last[3][0] - control_pair_last[1][0]
             if abs(delay) <= 60:
                 log.info('CONTROL TIMING F0=10/1000[1,3] TRANSITION=%s->%s '
-                         'REG3_MINUS_REG1=%+.3fs (observed, not command latency)',
-                         before, after, delay)
+                         'REG3_MINUS_REG1=%+.3fs (not command latency)', before, after, delay)
 
 
 def print_control_register_watch():
-    log.info('CONTROL REGISTER WATCH (passive, no register writes)')
+    log.info('CONTROL REGISTER WATCH (passive)')
     with mqtt_lock:
         snapshot = dict(last_data)
     for func, addr in CONTROL_BLOCKS:
@@ -115,11 +117,13 @@ def print_control_register_watch():
         for index, value in enumerate(values):
             log.info('CONTROL F0=%s/%s[%s] VALUE=%s CHANGES=%s',
                      func, addr, index, value, f0_changes[(func, addr, index)])
-    log.info('CONTROL TIMING RECENT (last 10 observed transitions)')
+    log.info('CONTROL TIMING RECENT (last 10 changes)')
     for when, func, addr, index, before, after, interval in list(control_events)[-10:]:
         log.info('CONTROL EVENT AGE=%.1fs F0=%s/%s[%s] %s->%s SINCE_PREVIOUS=%s',
                  max(0., time.monotonic()-when), func, addr, index, before, after,
                  f'{interval:.3f}s' if interval is not None else 'N/A')
+    log.info('CONTROL FRAME COUNTS READ03=%s WRITE16=%s ACK16=%s',
+             dict(control_reads), dict(control_writes), dict(control_acks))
 
 
 
@@ -469,13 +473,25 @@ def decode_buffer(buf):
             addr = struct.unpack('>H', packet[2:4])[0]
             count = packet[6] // 2
             values = struct.unpack(f'>{count}h', packet[7:-2])
+            if slave == 0xF0 and addr in (1000, 2000):
+                control_writes[addr] += 1
+                log.info('CONTROL OBSERVED WRITE16 F0 ADDR=%s COUNT=%s VALUES=%s',
+                         addr, count, values)
             if slave == 0xF0:
                 process_register(10, addr, values)
             else:
                 analyze_block(slave, addr, values)
+        elif kind == 'ack16' and slave == 0xF0:
+            ack_addr, ack_count = struct.unpack('>HH', packet[2:6])
+            if ack_addr in (1000, 2000):
+                control_acks[ack_addr] += 1
+                log.info('CONTROL OBSERVED ACK16 F0 ADDR=%s COUNT=%s', ack_addr, ack_count)
         elif kind == 'request03' and slave == 0xF0:
             addr, count = struct.unpack('>HH', packet[2:6])
             add_request(slave, addr, count)
+            if addr == 2000:
+                control_reads[addr] += 1
+                log.info('CONTROL OBSERVED READ03 F0 ADDR=%s COUNT=%s', addr, count)
         elif kind == 'response03' and slave == 0xF0:
             handle_response(packet)
         elif kind == 'exception03' and slave == 0xF0:
