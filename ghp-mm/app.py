@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.7. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.8. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.7'
+VERSION = '2.6.8'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -75,6 +75,52 @@ frame_last = {}
 frame_periods = defaultdict(lambda: deque(maxlen=PERIOD_SAMPLES))
 focus_f0, focus_e0 = deque(maxlen=FOCUS_HISTORY), deque(maxlen=FOCUS_HISTORY)
 focus_f0_total = focus_e0_total = 0
+# Diagnostic-only control watch. Timestamps are local observation times.
+CONTROL_BLOCKS = ((10, 1000), (3, 2000))
+control_last_change = {}
+control_events = deque(maxlen=40)
+control_pair_last = {}
+
+
+def record_control_change(func, addr, index, before, after, now):
+    reg = (func, addr, index)
+    previous = control_last_change.get(reg)
+    interval = now - previous if previous is not None else None
+    control_last_change[reg] = now
+    control_events.append((now, func, addr, index, before, after, interval))
+    log.info('CONTROL CHANGED F0=%s/%s[%s] %s -> %s SINCE_PREVIOUS=%s',
+             func, addr, index, before, after,
+             f'{interval:.3f}s' if interval is not None else 'N/A')
+    if (func, addr) == (10, 1000) and index in (1, 3):
+        control_pair_last[index] = (now, before, after)
+        other = control_pair_last.get(3 if index == 1 else 1)
+        if other and other[1:] == (before, after):
+            delay = (control_pair_last[3][0] - control_pair_last[1][0])
+            if abs(delay) <= 60:
+                log.info('CONTROL TIMING F0=10/1000[1,3] TRANSITION=%s->%s '
+                         'REG3_MINUS_REG1=%+.3fs (observed, not command latency)',
+                         before, after, delay)
+
+
+def print_control_register_watch():
+    log.info('CONTROL REGISTER WATCH (passive, no register writes)')
+    with mqtt_lock:
+        snapshot = dict(last_data)
+    for func, addr in CONTROL_BLOCKS:
+        values = snapshot.get((func, addr))
+        if values is None:
+            log.info('CONTROL F0 FUNC=%s ADDR=%s DATA=N/A', func, addr)
+            continue
+        log.info('CONTROL F0 FUNC=%s ADDR=%s COUNT=%s', func, addr, len(values))
+        for index, value in enumerate(values):
+            log.info('CONTROL F0=%s/%s[%s] VALUE=%s CHANGES=%s',
+                     func, addr, index, value, f0_changes[(func, addr, index)])
+    log.info('CONTROL TIMING RECENT (last 10 observed transitions)')
+    for when, func, addr, index, before, after, interval in list(control_events)[-10:]:
+        log.info('CONTROL EVENT AGE=%.1fs F0=%s/%s[%s] %s->%s SINCE_PREVIOUS=%s',
+                 max(0., time.monotonic()-when), func, addr, index, before, after,
+                 f'{interval:.3f}s' if interval is not None else 'N/A')
+
 
 
 def crc16(data):
@@ -213,6 +259,8 @@ def process_register(func, addr, values):
             after = values[i] if i < len(values) else None
             if before != after:
                 log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s', func, addr, i, before, after)
+                if key in CONTROL_BLOCKS:
+                    record_control_change(func, addr, i, before, after, time.monotonic())
                 if key in F0_WATCH:
                     now = time.monotonic()
                     f0_changes[(func, addr, i)] += 1
@@ -588,6 +636,7 @@ def print_statistics():
                  entry['min_delay'], entry['delay_sum']/n, entry['max_delay'])
     focus_analysis()
     print_known_sensor_values()
+    print_control_register_watch()
     with mqtt_lock:
         connected = mqtt_connected
     log.info('MQTT CONNECTED=%s PUBLISH_ERRORS=%s', connected, stats['mqtt_errors'])
