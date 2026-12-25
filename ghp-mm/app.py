@@ -1,581 +1,630 @@
 #!/usr/bin/env python3
-
-import serial
-import struct
-import time
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.6. No serial writes."""
 import json
 import logging
+import struct
+import threading
+import time
+from collections import defaultdict, deque
+
+import serial
 import paho.mqtt.client as mqtt
 
+VERSION = '2.6.6'
+PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
+BAUD = 9600
+MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
+READ_DELAY, REQUEST_TIMEOUT, MAX_BUFFER, MAX_PENDING = .01, 10., 8192, 32
+REPORT_INTERVAL, WINDOW = 60., 2.
+MIN_MATCHES, MIN_MATCH_RATE, MAX_PAIRS, MAX_EVENTS, SEQUENCE_LENGTH = 20, 50., 500, 100, 30
+DEVICES = (0xF0, 0xFB, 0xE0)
+WATCH_PAIRS = ((0, 8, 8000, 5), (0, 7, 8000, 6), (0, 11, 8016, 15),
+               (0, 10, 8000, 3), (16, 5, 8000, 0))
+F0_WATCH = ((10, 300), (10, 316), (10, 332), (10, 1000), (3, 2000))
+F0_CROSS_REGS = ((10, 316, 4), (10, 332, 4), (10, 316, 8), (10, 316, 7))
+CROSS_WINDOW, CROSS_WINDOWS = 2., (.25, .5, 1., 2.)
+MAX_CROSS_KEYS, MAX_CROSS_HISTORY, PERIOD_SAMPLES = 100, 300, 100
+WATCH_REMOTE = {(0xFB, a, i) for a, i, b, j in WATCH_PAIRS} | \
+               {(0xE0, b, j) for a, i, b, j in WATCH_PAIRS}
+FOCUS_F0 = (10, 316, 7)
+FOCUS_E0 = (8000, 5)
+FOCUS_HISTORY = 120
+FOCUS_WINDOWS = (.5, 1., 1.5, 2.)
 
-# ==================================================
-# CONFIGURATION
-# ==================================================
-
-VERSION = "2.4.4"
-
-CONFIG_FILE = "/data/options.json"
-
-SERIAL_PORT = (
-    "/dev/serial/by-id/"
-    "usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0"
-)
-
-BAUDRATE = 9600
-
-MQTT_HOST = "core-mosquitto"
-MQTT_PORT = 1883
-MQTT_USER = ""
-MQTT_PASSWORD = ""
-
-MQTT_TOPIC_PREFIX = "GHP/10/240"
-
-READ_DELAY = 0.05
-
-
-# ==================================================
-# LOGGING
-# ==================================================
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s: %(message)s"
-)
-
-logger = logging.getLogger("GHP-MM08")
-
-
-# ==================================================
-# LOAD OPTIONS
-# ==================================================
-
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
+log = logging.getLogger('GHP-MM08')
 try:
+    with open('/data/options.json', encoding='utf-8') as fh:
+        opts = json.load(fh)
+    MQTT_HOST = opts.get('mqtt_host', MQTT_HOST)
+    MQTT_PORT = int(opts.get('mqtt_port', MQTT_PORT))
+    MQTT_USER = opts.get('mqtt_user', '')
+    MQTT_PASSWORD = opts.get('mqtt_password', '')
+    log.info('Настройки MQTT загружены')
+except (OSError, ValueError, TypeError) as exc:
+    log.warning('Настройки MQTT по умолчанию: %s', exc)
 
-    with open(CONFIG_FILE, "r") as f:
-        options = json.load(f)
-
-    MQTT_HOST = options.get(
-        "mqtt_host",
-        MQTT_HOST
-    )
-
-    MQTT_PORT = int(
-        options.get(
-            "mqtt_port",
-            MQTT_PORT
-        )
-    )
-
-    MQTT_USER = options.get(
-        "mqtt_user",
-        MQTT_USER
-    )
-
-    MQTT_PASSWORD = options.get(
-        "mqtt_password",
-        MQTT_PASSWORD
-    )
-
-    logger.info("Настройки MQTT загружены")
-
-except Exception as e:
-
-    logger.warning(
-        f"Ошибка загрузки настроек: {e}"
-    )
-
-
-# ==================================================
-# GLOBAL VARIABLES
-# ==================================================
-
-buffer = bytearray()
-
+rx = bytearray()
+pending = deque()
 last_data = {}
+blocks = {0xFB: {}, 0xE0: {}}
+events = {0xFB: deque(maxlen=MAX_EVENTS), 0xE0: deque(maxlen=MAX_EVENTS)}
+change_counts = defaultdict(int)
+sequences = defaultdict(lambda: deque(maxlen=SEQUENCE_LENGTH))
+pairs = {}
+requests = defaultdict(lambda: dict(requests=0, responses=0, exceptions=0, timeouts=0))
+stats = defaultdict(int)
+dev_stats = defaultdict(lambda: dict(frames=0, bytes=0))
+mqtt_client, mqtt_connected = None, False
+mqtt_lock = threading.Lock()
+started = time.monotonic()
+last_report = started
+f0_changes = defaultdict(int)
+f0_recent = deque(maxlen=100)
+cross_events = deque(maxlen=MAX_CROSS_HISTORY)
+cross_stats = defaultdict(lambda: dict(matches=0, delay_sum=0., min_delay=None,
+                                       max_delay=None, same_direction=0, same_delta=0,
+                                       windows=[0] * len(CROSS_WINDOWS)))
+frame_last = {}
+frame_periods = defaultdict(lambda: deque(maxlen=PERIOD_SAMPLES))
+focus_f0 = deque(maxlen=FOCUS_HISTORY)
+focus_e0 = deque(maxlen=FOCUS_HISTORY)
+focus_f0_total = 0
+focus_e0_total = 0
 
-mqtt_connected = False
 
-mqtt_client = None
+def crc16(data):
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0xA001) if crc & 1 else crc >> 1
+    return crc & 0xFFFF
 
 
-# ==================================================
-# MQTT CALLBACKS
-# ==================================================
+def crc_ok(frame):
+    return len(frame) >= 4 and int.from_bytes(frame[-2:], 'little') == crc16(frame[:-2])
 
-def on_connect(
-    client,
-    userdata,
-    flags,
-    reason_code,
-    properties
-):
 
+def publish(func, addr, values):
+    with mqtt_lock:
+        connected = mqtt_connected
+    if not connected or mqtt_client is None:
+        return
+    topic = f'GHP/{func}/240/{addr}'
+    try:
+        info = mqtt_client.publish(topic, json.dumps(list(values)), qos=1, retain=True)
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            stats['mqtt_errors'] += 1
+            log.error('MQTT publish %s rc=%s', topic, info.rc)
+    except Exception as exc:
+        stats['mqtt_errors'] += 1
+        log.error('MQTT publish %s: %s', topic, exc)
+
+
+def on_connect(client, userdata, flags, reason_code, properties):
     global mqtt_connected
-
-    if reason_code == 0:
-
-        mqtt_connected = True
-
-        logger.info(
-            "MQTT: подключение установлено"
-        )
-
-        # Повторная публикация последних данных
-        # после восстановления соединения
-
-        for addr, payload in list(last_data.items()):
-
-            publish_register(
-                addr,
-                payload
-            )
-
+    with mqtt_lock:
+        mqtt_connected = reason_code == 0
+        cached = list(last_data.items())
+    if mqtt_connected:
+        log.info('MQTT: подключение установлено')
+        for (func, addr), values in cached:
+            publish(func, addr, values)
     else:
-
-        mqtt_connected = False
-
-        logger.error(
-            f"MQTT: ошибка подключения {reason_code}"
-        )
+        log.error('MQTT: ошибка подключения %s', reason_code)
 
 
-def on_disconnect(
-    client,
-    userdata,
-    disconnect_flags,
-    reason_code,
-    properties
-):
-
+def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
     global mqtt_connected
+    with mqtt_lock:
+        mqtt_connected = False
+    log.warning('MQTT: отключение %s', reason_code)
 
-    mqtt_connected = False
-
-    logger.warning(
-        f"MQTT: соединение потеряно ({reason_code})"
-    )
-
-
-# ==================================================
-# MQTT INITIALIZATION
-# ==================================================
 
 def setup_mqtt():
-
     global mqtt_client
-
-    logger.info(
-        f"MQTT connect: {MQTT_HOST}:{MQTT_PORT}"
-    )
-
-    mqtt_client = mqtt.Client(
-        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-        client_id="ghp_mm08_bridge",
-        protocol=mqtt.MQTTv311
-    )
-
+    mqtt_client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+                             client_id='ghp_mm08_dev', protocol=mqtt.MQTTv311)
     mqtt_client.on_connect = on_connect
     mqtt_client.on_disconnect = on_disconnect
-
-    # Авторизация MQTT
-
     if MQTT_USER:
-
-        mqtt_client.username_pw_set(
-            username=MQTT_USER,
-            password=MQTT_PASSWORD
-        )
-
-        logger.info(
-            "MQTT: авторизация по имени пользователя включена"
-        )
-
-    else:
-
-        logger.warning(
-            "MQTT: имя пользователя не задано"
-        )
-
-    mqtt_client.reconnect_delay_set(
-        min_delay=2,
-        max_delay=30
-    )
-
-    mqtt_client.connect_async(
-        MQTT_HOST,
-        MQTT_PORT,
-        60
-    )
-
+        mqtt_client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
+    mqtt_client.reconnect_delay_set(min_delay=2, max_delay=30)
+    mqtt_client.connect_async(MQTT_HOST, MQTT_PORT, 60)
     mqtt_client.loop_start()
-
-    logger.info(
-        "MQTT: цикл подключения запущен"
-    )
+    log.info('MQTT connect: %s:%s', MQTT_HOST, MQTT_PORT)
 
 
-# ==================================================
-# MODBUS CRC16
-# ==================================================
-
-def modbus_crc16(data: bytes) -> int:
-
-    crc = 0xFFFF
-
-    for pos in data:
-
-        crc ^= pos
-
-        for _ in range(8):
-
-            if crc & 1:
-
-                crc >>= 1
-                crc ^= 0xA001
-
-            else:
-
-                crc >>= 1
-
-    return crc
-
-
-def verify_modbus_crc(data: bytes) -> bool:
-
-    if len(data) < 4:
-        return False
-
-    received_crc = struct.unpack(
-        "<H",
-        data[-2:]
-    )[0]
-
-    calculated_crc = modbus_crc16(
-        data[:-2]
-    )
-
-    return received_crc == calculated_crc
+def cross_change(device, reg, old, new, now):
+    """Temporal proximity only, not a proof of sensor identity."""
+    while cross_events and now - cross_events[0]['time'] > CROSS_WINDOW:
+        cross_events.popleft()
+    item = dict(device=device, reg=reg, old=old, new=new, time=now, used=set())
+    for other in cross_events:
+        if other['device'] == device:
+            continue
+        f0 = item if device == 0xF0 else other if other['device'] == 0xF0 else None
+        if f0 is None or f0['reg'] not in F0_CROSS_REGS:
+            continue
+        remote = other if f0 is item else item
+        remote_key = (remote['device'], *remote['reg'])
+        key = (f0['reg'], remote_key)
+        if key not in cross_stats and len(cross_stats) >= MAX_CROSS_KEYS:
+            continue
+        if key in item['used'] or key in other['used']:
+            continue
+        delta = remote['time'] - f0['time']
+        if abs(delta) > CROSS_WINDOW:
+            continue
+        item['used'].add(key)
+        other['used'].add(key)
+        entry = cross_stats[key]
+        entry['matches'] += 1
+        entry['delay_sum'] += delta
+        entry['min_delay'] = delta if entry['min_delay'] is None else min(entry['min_delay'], delta)
+        entry['max_delay'] = delta if entry['max_delay'] is None else max(entry['max_delay'], delta)
+        f0_delta, remote_delta = f0['new'] - f0['old'], remote['new'] - remote['old']
+        if (f0_delta > 0) == (remote_delta > 0):
+            entry['same_direction'] += 1
+        if f0_delta == remote_delta:
+            entry['same_delta'] += 1
+        for i, width in enumerate(CROSS_WINDOWS):
+            if abs(delta) <= width:
+                entry['windows'][i] += 1
+    cross_events.append(item)
 
 
-# ==================================================
-# MQTT PUBLISH
-# ==================================================
+def process_register(func, addr, values):
+    global focus_f0_total
+    key = (func, addr)
+    publish(func, addr, values)
+    with mqtt_lock:
+        old = last_data.get(key)
+        last_data[key] = values
+    if old is None:
+        log.info('NEW FUNC=%s ADDR=%s DATA=%s', func, addr, values)
+    elif old != values:
+        for i in range(max(len(old), len(values))):
+            before = old[i] if i < len(old) else None
+            after = values[i] if i < len(values) else None
+            if before != after:
+                log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s', func, addr, i, before, after)
+                if key in F0_WATCH:
+                    now = time.monotonic()
+                    f0_changes[(func, addr, i)] += 1
+                    f0_recent.append((now, func, addr, i, before, after))
+                    if (func, addr, i) in F0_CROSS_REGS and before is not None and after is not None:
+                        cross_change(0xF0, (func, addr, i), before, after, now)
+                        if (func, addr, i) == FOCUS_F0:
+                            focus_f0_total += 1
+                            focus_f0.append((now, before, after))
 
-def publish_register(addr, payload):
 
-    if not mqtt_connected:
+def prune_events(now):
+    for queue in events.values():
+        while queue and now - queue[0]['time'] > WINDOW:
+            queue.popleft()
+
+
+def record_change(slave, addr, index, old, new):
+    global focus_e0_total
+    now = time.monotonic()
+    reg = (slave, addr, index)
+    change_counts[reg] += 1
+    sequences[reg].append((old, new))
+    event = dict(slave=slave, addr=addr, index=index, old=old, new=new, time=now, matched=set())
+    prune_events(now)
+    opposite = 0xE0 if slave == 0xFB else 0xFB
+    for other in events[opposite]:
+        if old != other['old'] or new != other['new']:
+            continue
+        fb, e0 = (event, other) if slave == 0xFB else (other, event)
+        key = (fb['addr'], fb['index'], e0['addr'], e0['index'])
+        if key in event['matched'] or key in other['matched']:
+            continue
+        if key not in pairs and len(pairs) >= MAX_PAIRS:
+            continue
+        delay = e0['time'] - fb['time']
+        if abs(delay) > WINDOW:
+            continue
+        event['matched'].add(key)
+        other['matched'].add(key)
+        if key not in pairs:
+            pairs[key] = dict(matches=0, delay_sum=0., fb_first=0, e0_first=0,
+                              transitions=deque(maxlen=SEQUENCE_LENGTH),
+                              matched_events=deque(maxlen=SEQUENCE_LENGTH),
+                              min_delay=None, max_delay=None)
+        pair = pairs[key]
+        pair['matches'] += 1
+        pair['delay_sum'] += delay
+        pair['min_delay'] = delay if pair['min_delay'] is None else min(pair['min_delay'], delay)
+        pair['max_delay'] = delay if pair['max_delay'] is None else max(pair['max_delay'], delay)
+        pair['transitions'].append((old, new))
+        pair['matched_events'].append((fb['time'], e0['time'], old, new))
+        if delay > 0:
+            pair['fb_first'] += 1
+        elif delay < 0:
+            pair['e0_first'] += 1
+    events[slave].append(event)
+    if reg in WATCH_REMOTE:
+        cross_change(slave, (addr, index), old, new, now)
+    if slave == 0xE0 and (addr, index) == FOCUS_E0:
+        focus_e0_total += 1
+        focus_e0.append((now, old, new))
+
+
+def analyze_block(slave, addr, values):
+    key = (addr, len(values))
+    entry = blocks[slave].get(key)
+    if entry is None:
+        blocks[slave][key] = dict(data=values, frames=1, changes=0)
+        log.info('NEW %02X BLOCK ADDR=%s COUNT=%s', slave, addr, len(values))
         return
-
-    topic = f"{MQTT_TOPIC_PREFIX}/{addr}"
-
-    payload_json = json.dumps(
-        list(payload)
-    )
-
-    try:
-
-        result = mqtt_client.publish(
-            topic,
-            payload_json,
-            qos=1,
-            retain=True
-        )
-
-        if result.rc != mqtt.MQTT_ERR_SUCCESS:
-
-            logger.error(
-                f"MQTT publish error: "
-                f"topic={topic} "
-                f"rc={result.rc}"
-            )
-
-    except Exception as e:
-
-        logger.error(
-            f"MQTT publish exception: {e}"
-        )
-
-
-# ==================================================
-# REGISTER PROCESSING
-# ==================================================
-
-def process_register(addr, payload):
-
-    # Публикуем каждый полученный регистр
-
-    publish_register(
-        addr,
-        payload
-    )
-
-    # Логируем только новые или изменившиеся данные
-
-    if addr not in last_data:
-
-        last_data[addr] = payload
-
-        logger.info(
-            f"NEW ADDR {addr}: {payload}"
-        )
-
+    entry['frames'] += 1
+    old = entry['data']
+    if old == values:
         return
+    entry['changes'] += 1
+    entry['data'] = values
+    for i, (before, after) in enumerate(zip(old, values)):
+        if before != after:
+            record_change(slave, addr, i, before, after)
 
-    old_payload = last_data[addr]
 
-    if old_payload == payload:
+def expire_requests():
+    now = time.monotonic()
+    while pending and now - pending[0]['time'] > REQUEST_TIMEOUT:
+        req = pending.popleft()
+        requests[req['addr']]['timeouts'] += 1
+
+
+def add_request(slave, addr, count):
+    expire_requests()
+    if len(pending) >= MAX_PENDING:
+        req = pending.popleft()
+        requests[req['addr']]['timeouts'] += 1
+        stats['queue_overflows'] += 1
+    pending.append(dict(slave=slave, addr=addr, count=count, time=time.monotonic()))
+    requests[addr]['requests'] += 1
+
+
+def handle_response(packet):
+    slave = packet[0]
+    count = packet[2] // 2
+    values = struct.unpack(f'>{count}h', packet[3:-2])
+    expire_requests()
+    index = next((i for i, req in enumerate(pending)
+                  if req['slave'] == slave and req['count'] == count), None)
+    if index is None:
+        stats['unmatched'] += 1
+        if stats['unmatched'] <= 5 or stats['unmatched'] % 50 == 0:
+            log.warning('UNMATCHED RESPONSE COUNT=%s RAW=%s', count, packet.hex(' '))
         return
-
-    logger.info(
-        f"CHANGED ADDR {addr}"
-    )
-
-    for index, (old, new) in enumerate(
-        zip(old_payload, payload)
-    ):
-
-        if old != new:
-
-            logger.info(
-                f"REG[{index}] "
-                f"{old} -> {new}"
-            )
-
-    last_data[addr] = payload
+    req = pending[index]
+    del pending[index]
+    requests[req['addr']]['responses'] += 1
+    if slave == 0xF0:
+        process_register(3, req['addr'], values)
 
 
-# ==================================================
-# MODBUS DECODER
-# ==================================================
+def handle_exception(packet):
+    slave = packet[0]
+    expire_requests()
+    index = next((i for i, req in enumerate(pending) if req['slave'] == slave), None)
+    if index is None:
+        stats['unmatched_exceptions'] += 1
+        return
+    req = pending[index]
+    del pending[index]
+    requests[req['addr']]['exceptions'] += 1
+
+
+def identify_frame(buf):
+    if len(buf) < 2:
+        return 'wait', 0, None
+    if buf[0] not in DEVICES:
+        return 'invalid', 1, None
+    func = buf[1]
+    if func == 0x83:
+        if len(buf) < 5:
+            return 'wait', 0, None
+        return ('valid', 5, 'exception03') if crc_ok(buf[:5]) else ('invalid', 1, None)
+    if func in (0x03, 0x04):
+        if len(buf) < 3:
+            return 'wait', 0, None
+        if len(buf) >= 8 and crc_ok(buf[:8]):
+            addr, count = struct.unpack('>HH', buf[2:6])
+            if 1 <= count <= 125:
+                return 'valid', 8, f'request{func:02X}'
+        byte_count = buf[2]
+        if not 0 < byte_count <= 250 or byte_count % 2:
+            return 'invalid', 1, None
+        size = byte_count + 5
+        if len(buf) < size:
+            return 'wait', 0, None
+        return ('valid', size, f'response{func:02X}') if crc_ok(buf[:size]) else ('invalid', 1, None)
+    if func == 0x10:
+        if len(buf) < 7:
+            return 'wait', 0, None
+        if len(buf) >= 8 and crc_ok(buf[:8]):
+            return 'valid', 8, 'ack16'
+        byte_count = buf[6]
+        if not 0 < byte_count <= 250 or byte_count % 2:
+            return 'invalid', 1, None
+        size = byte_count + 9
+        if len(buf) < size:
+            return 'wait', 0, None
+        return ('valid', size, 'write16') if crc_ok(buf[:size]) else ('invalid', 1, None)
+    return 'invalid', 1, None
+
 
 def decode_buffer(buf):
-
     while True:
-
-        if len(buf) < 8:
-            return buf
-
-        pos = buf.find(0xF0)
-
+        expire_requests()
+        if len(buf) < 2:
+            return
+        pos = next((i for i, byte in enumerate(buf) if byte in DEVICES), -1)
         if pos < 0:
-
-            if len(buf) > 8:
-                return buf[-8:]
-
-            return buf
-
-        if pos > 0:
-            buf = buf[pos:]
-
-        if len(buf) < 8:
-            return buf
-
-        func = buf[1]
-
-        # ------------------------------------------
-        # FUNCTION 16
-        # WRITE MULTIPLE REGISTERS
-        # ------------------------------------------
-
-        if func == 16:
-
-            byte_count = buf[6]
-
-            packet_size = byte_count + 9
-
-            if len(buf) < packet_size:
-                return buf
-
-            packet = bytes(
-                buf[:packet_size]
-            )
-
-            if verify_modbus_crc(packet):
-
-                addr = struct.unpack(
-                    ">H",
-                    packet[2:4]
-                )[0]
-
-                count = (
-                    packet_size - 9
-                ) // 2
-
-                payload = struct.unpack(
-                    f">{count}h",
-                    packet[7:-2]
-                )
-
-                process_register(
-                    addr,
-                    payload
-                )
-
-                buf = buf[packet_size:]
-
-                continue
-
-            buf = buf[1:]
-
+            stats['discarded'] += len(buf)
+            buf.clear()
+            return
+        if pos:
+            stats['discarded'] += pos
+            del buf[:pos]
+        status, size, kind = identify_frame(buf)
+        if status == 'wait':
+            return
+        if status == 'invalid':
+            stats['invalid'] += 1
+            stats['discarded'] += 1
+            del buf[0]
             continue
+        packet = bytes(buf[:size])
+        slave = packet[0]
+        stats['valid'] += 1
+        dev_stats[slave]['frames'] += 1
+        dev_stats[slave]['bytes'] += size
+        now = time.monotonic()
+        frame_key = (slave, kind)
+        if frame_key in frame_last:
+            frame_periods[frame_key].append(now - frame_last[frame_key])
+        frame_last[frame_key] = now
+        if kind == 'write16':
+            addr = struct.unpack('>H', packet[2:4])[0]
+            count = packet[6] // 2
+            values = struct.unpack(f'>{count}h', packet[7:-2])
+            if slave == 0xF0:
+                process_register(10, addr, values)
+            else:
+                analyze_block(slave, addr, values)
+        elif kind == 'request03' and slave == 0xF0:
+            addr, count = struct.unpack('>HH', packet[2:6])
+            add_request(slave, addr, count)
+        elif kind == 'response03' and slave == 0xF0:
+            handle_response(packet)
+        elif kind == 'exception03' and slave == 0xF0:
+            handle_exception(packet)
+        del buf[:size]
 
-        # ------------------------------------------
-        # FUNCTION 03
-        # READ REQUEST
-        # ------------------------------------------
 
-        elif func == 3:
+def sequence_score(key):
+    a, i, b, j = key
+    fb_seq = list(sequences[(0xFB, a, i)])
+    e0_seq = list(sequences[(0xE0, b, j)])
+    if not fb_seq or not e0_seq:
+        return 0.
+    prev = [0] * (len(e0_seq) + 1)
+    for x in fb_seq:
+        curr = [0]
+        for j, y in enumerate(e0_seq, 1):
+            curr.append(prev[j-1]+1 if x == y else max(prev[j], curr[-1]))
+        prev = curr
+    return 100. * prev[-1] / max(len(fb_seq), len(e0_seq))
 
-            packet = bytes(
-                buf[:8]
-            )
 
-            if verify_modbus_crc(packet):
+def current_value(slave, addr, index):
+    candidates = [(key, entry) for key, entry in blocks[slave].items()
+                  if key[0] == addr and index < len(entry['data'])]
+    if not candidates:
+        return 'N/A'
+    return str(max(candidates, key=lambda row: row[1]['frames'])[1]['data'][index])
 
-                addr = struct.unpack(
-                    ">H",
-                    packet[2:4]
-                )[0]
 
-                # Запросы чтения не публикуем
-
-                buf = buf[8:]
-
+def focus_analysis():
+    """One-to-one matching of focused changes. Results remain exploratory."""
+    f0, e0 = list(focus_f0), list(focus_e0)
+    f0_values = last_data.get((FOCUS_F0[0], FOCUS_F0[1]))
+    f0_value = f0_values[FOCUS_F0[2]] if f0_values and len(f0_values) > FOCUS_F0[2] else 'N/A'
+    e0_value = current_value(0xE0, *FOCUS_E0)
+    log.info('FOCUSED F0/E0 ANALYSIS F0=10/316/7 VALUE=%s E0=8000/5 VALUE=%s '
+             'F0_CHANGES=%s E0_CHANGES=%s HISTORY=%s/%s',
+             f0_value, e0_value, focus_f0_total, focus_e0_total, len(f0), len(e0))
+    for width in FOCUS_WINDOWS:
+        used, matches = set(), []
+        for t, old, new in f0:
+            candidates = [(abs(te-t), idx, te, oe, ne) for idx, (te, oe, ne) in enumerate(e0)
+                          if idx not in used and abs(te-t) <= width]
+            if not candidates:
                 continue
+            _, idx, te, oe, ne = min(candidates)
+            used.add(idx)
+            matches.append((te-t, old, new, oe, ne))
+        n = len(matches)
+        direction = sum((new > old) == (ne > oe) for _, old, new, oe, ne in matches)
+        same_delta = sum(new-old == ne-oe for _, old, new, oe, ne in matches)
+        log.info('FOCUS WINDOW=%.2fs MATCHES=%s F0_COVERAGE=%.1f%% E0_COVERAGE=%.1f%% '
+                 'SAME_DIRECTION=%.1f%% SAME_DELTA=%.1f%% AVG_DELAY=%s',
+                 width, n, 100*n/len(f0) if f0 else 0., 100*n/len(e0) if e0 else 0.,
+                 100*direction/n if n else 0., 100*same_delta/n if n else 0.,
+                 f'{sum(x[0] for x in matches)/n:+.3f}s' if n else 'N/A')
+        if width == 2. and matches:
+            examples = ','.join(f'F0:{old}->{new}/E0:{oe}->{ne}@{delay:+.3f}s'
+                                for delay, old, new, oe, ne in matches[-3:])
+            log.info('FOCUS TRANSITIONS %s', examples)
+    if isinstance(f0_value, int) and e0_value != 'N/A':
+        log.info('FOCUS CURRENT OFFSET E0_MINUS_F0=%s', int(e0_value)-f0_value)
 
-            buf = buf[1:]
 
+def print_known_sensor_values():
+    """Values from previous author's YAML; names not independently verified."""
+    sensors = (
+        ('Ambient temperature', 10, 300, 2, 1, 'C'),
+        ('Outlet temperature', 10, 300, 3, 1, 'C'),
+        ('Return temperature', 10, 316, 13, 1, 'C'),
+        ('Water inlet pressure', 10, 332, 3, 10, 'bar'),
+        ('Water outlet pressure', 10, 332, 4, 10, 'bar'),
+        ('Water flow', 10, 332, 5, 10, 'm3/h'),
+    )
+    log.info('KNOWN SENSOR VALUES (unverified labels from previous YAML)')
+    with mqtt_lock:
+        snapshot = dict(last_data)
+    for name, func, addr, index, divisor, unit in sensors:
+        values = snapshot.get((func, addr))
+        if values is None or index >= len(values):
+            log.info('SENSOR=%s F0=%s/%s[%s] RAW=N/A VALUE=N/A', name, func, addr, index)
             continue
-
-        # ------------------------------------------
-        # UNKNOWN FUNCTION
-        # ------------------------------------------
-
-        buf = buf[1:]
+        raw = values[index]
+        log.info('SENSOR=%s F0=%s/%s[%s] RAW=%s VALUE=%.1f %s',
+                 name, func, addr, index, raw, raw/divisor, unit)
 
 
-# ==================================================
-# SERIAL CONNECTION
-# ==================================================
+def print_statistics():
+    global last_report
+    now = time.monotonic()
+    if now - last_report < REPORT_INTERVAL:
+        return
+    last_report = now
+    expire_requests()
+    log.info('=' * 60)
+    log.info('GHP-MM08 REGISTER MAP v%s UPTIME=%ds', VERSION, int(now-started))
+    log.info('SERIAL RX=%s VALID=%s INVALID=%s DISCARDED=%s OVERFLOWS=%s ERRORS=%s',
+             stats['rx_bytes'], stats['valid'], stats['invalid'], stats['discarded'],
+             stats['overflows'], stats['serial_errors'])
+    for slave in DEVICES:
+        d = dev_stats[slave]
+        log.info('DEVICE=%02X FRAMES=%s BYTES=%s', slave, d['frames'], d['bytes'])
+    for addr, s in sorted(requests.items()):
+        log.info('FUNC03 ADDR=%s REQUESTS=%s RESPONSES=%s EXCEPTIONS=%s TIMEOUTS=%s',
+                 addr, s['requests'], s['responses'], s['exceptions'], s['timeouts'])
+    log.info('UNMATCHED_RESPONSES=%s', stats['unmatched'])
+    log.info('FRAME PERIODICITY (last %s intervals per device/function)', PERIOD_SAMPLES)
+    for (slave, kind), periods in sorted(frame_periods.items()):
+        if periods:
+            log.info('DEVICE=%02X KIND=%s PERIOD_N=%s MIN=%.3fs AVG=%.3fs MAX=%.3fs',
+                     slave, kind, len(periods), min(periods), sum(periods)/len(periods), max(periods))
+    log.info('REGISTER CORRELATION MAP')
+    for key, pair in sorted(pairs.items(), key=lambda item: item[1]['matches'], reverse=True)[:20]:
+        a, i, b, j = key
+        n = pair['matches']
+        fb_n, e0_n = change_counts[(0xFB, a, i)], change_counts[(0xE0, b, j)]
+        fb_rate = 100*n/fb_n if fb_n else 0.
+        e0_rate = 100*n/e0_n if e0_n else 0.
+        direction = ('FB_FIRST' if pair['fb_first'] > pair['e0_first'] else
+                     'E0_FIRST' if pair['e0_first'] > pair['fb_first'] else 'MIXED')
+        status = 'CANDIDATE' if n >= MIN_MATCHES and min(fb_rate, e0_rate) >= MIN_MATCH_RATE else 'OBSERVING'
+        log.info('FB=%s/%s E0=%s/%s MATCHES=%s FB_CHANGES=%s E0_CHANGES=%s '
+                 'FB_RATE=%.1f%% E0_RATE=%.1f%% SIGNED_DELAY=%+.3fs '
+                 'DIRECTION=%s SEQUENCE_SCORE=%.1f%% STATUS=%s',
+                 a, i, b, j, n, fb_n, e0_n, fb_rate, e0_rate,
+                 pair['delay_sum']/n, direction, sequence_score(key), status)
+    log.info('REGISTER PAIR ANALYSIS')
+    for key in WATCH_PAIRS:
+        a, i, b, j = key
+        pair = pairs.get(key)
+        fb_n, e0_n = change_counts[(0xFB, a, i)], change_counts[(0xE0, b, j)]
+        n = pair['matches'] if pair else 0
+        log.info('FB=%s/%s VALUE=%s E0=%s/%s VALUE=%s MATCHES=%s '
+                 'FB_ONLY=%s E0_ONLY=%s DELAY_MIN=%s DELAY_AVG=%s DELAY_MAX=%s',
+                 a, i, current_value(0xFB, a, i), b, j, current_value(0xE0, b, j),
+                 n, max(0, fb_n-n), max(0, e0_n-n),
+                 f"{pair['min_delay']:+.3f}s" if pair else 'N/A',
+                 f"{pair['delay_sum']/n:+.3f}s" if pair else 'N/A',
+                 f"{pair['max_delay']:+.3f}s" if pair else 'N/A')
+        if pair:
+            sample = list(pair['matched_events'])[-3:]
+            transitions = [f'{old}->{new}@{e0_t-fb_t:+.3f}s'
+                           for fb_t, e0_t, old, new in sample]
+            log.info('FB=%s/%s E0=%s/%s VALUE_TRANSITIONS=%s SEQUENCE_COVERAGE=%.1f%%',
+                     a, i, b, j, ','.join(transitions), sequence_score(key))
+    log.info('F0 WATCH (changes observed, no cross-device identity inferred)')
+    for (func, addr, index), count in sorted(f0_changes.items()):
+        log.info('F0 FUNC=%s ADDR=%s REG=%s CHANGES=%s', func, addr, index, count)
+    log.info('F0 CROSS TIMING (exploratory, not register identities)')
+    for key, entry in sorted(cross_stats.items(), key=lambda row: row[1]['matches'], reverse=True)[:12]:
+        f0, remote = key
+        n = entry['matches']
+        windows = '/'.join(str(x) for x in entry['windows'])
+        log.info('F0=%s/%s/%s OTHER=%02X/%s/%s TIME_NEAR=%s '
+                 'WINDOW_COUNTS_025_050_100_200=%s SAME_DIRECTION=%.1f%% SAME_DELTA=%.1f%% '
+                 'DELAY_MIN=%+.3fs DELAY_AVG=%+.3fs DELAY_MAX=%+.3fs',
+                 *f0, remote[0], remote[1], remote[2], n, windows,
+                 100*entry['same_direction']/n, 100*entry['same_delta']/n,
+                 entry['min_delay'], entry['delay_sum']/n, entry['max_delay'])
+    focus_analysis()
+    print_known_sensor_values()
+    with mqtt_lock:
+        connected = mqtt_connected
+    log.info('MQTT CONNECTED=%s PUBLISH_ERRORS=%s', connected, stats['mqtt_errors'])
+    log.info('=' * 60)
+
 
 def open_serial():
-
     while True:
-
         try:
-
-            ser = serial.Serial(
-                port=SERIAL_PORT,
-                baudrate=BAUDRATE,
-                bytesize=serial.EIGHTBITS,
-                parity=serial.PARITY_NONE,
-                stopbits=serial.STOPBITS_ONE,
-                timeout=0
-            )
-
-            logger.info(
-                f"Serial port opened: {SERIAL_PORT}"
-            )
-
+            ser = serial.Serial(port=PORT, baudrate=BAUD, bytesize=serial.EIGHTBITS,
+                                parity=serial.PARITY_NONE, stopbits=serial.STOPBITS_ONE, timeout=0)
             ser.reset_input_buffer()
-
+            log.info('Serial port opened: %s', PORT)
             return ser
-
-        except Exception as e:
-
-            logger.error(
-                f"Serial connection error: {e}"
-            )
-
+        except (serial.SerialException, OSError) as exc:
+            log.error('Serial open: %s; retry in 5s', exc)
             time.sleep(5)
 
 
-# ==================================================
-# MAIN
-# ==================================================
-
 def main():
-
-    global buffer
-
-    logger.info(
-        f"GHP-MM08 MQTT Bridge v{VERSION}"
-    )
-
+    log.info('GHP-MM08 MQTT Bridge v%s', VERSION)
     setup_mqtt()
-
     ser = open_serial()
-
-    logger.info(
-        "Ожидание данных GHP-MM08..."
-    )
-
-    while True:
-
-        try:
-
-            data = ser.read(1)
-
-            if ser.in_waiting:
-
-                data += ser.read(
-                    ser.in_waiting
-                )
-
-            if data:
-
-                buffer.extend(data)
-
-                buffer = decode_buffer(
-                    buffer
-                )
-
-            time.sleep(READ_DELAY)
-
-        except serial.SerialException as e:
-
-            logger.error(
-                f"Serial error: {e}"
-            )
-
-            try:
-                ser.close()
-            except Exception:
-                pass
-
-            buffer.clear()
-
-            ser = open_serial()
-
-        except Exception as e:
-
-            logger.exception(
-                f"Ошибка основного цикла: {e}"
-            )
-
-            time.sleep(1)
-
-
-# ==================================================
-# START
-# ==================================================
-
-if __name__ == "__main__":
-
     try:
-
-        main()
-
-    except KeyboardInterrupt:
-
-        logger.info(
-            "Остановка GHP-MM08"
-        )
-
+        while True:
+            try:
+                waiting = ser.in_waiting
+                if waiting:
+                    data = ser.read(min(waiting, 4096))
+                    stats['rx_bytes'] += len(data)
+                    rx.extend(data)
+                    decode_buffer(rx)
+                    if len(rx) > MAX_BUFFER:
+                        stats['overflows'] += 1
+                        rx.clear()
+                        pending.clear()
+                        log.warning('Serial buffer overflow: reset')
+                expire_requests()
+                print_statistics()
+                time.sleep(READ_DELAY)
+            except (serial.SerialException, OSError) as exc:
+                stats['serial_errors'] += 1
+                log.error('Serial error: %s', exc)
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+                rx.clear()
+                pending.clear()
+                ser = open_serial()
+            except Exception:
+                log.exception('Ошибка основного цикла')
+                time.sleep(1)
     finally:
-
+        ser.close()
         if mqtt_client is not None:
-
             mqtt_client.loop_stop()
-
             mqtt_client.disconnect()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        log.info('Остановка GHP-MM08')
