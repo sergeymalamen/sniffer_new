@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.5. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.6. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.5'
+VERSION = '2.6.6'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -26,7 +26,6 @@ CROSS_WINDOW, CROSS_WINDOWS = 2., (.25, .5, 1., 2.)
 MAX_CROSS_KEYS, MAX_CROSS_HISTORY, PERIOD_SAMPLES = 100, 300, 100
 WATCH_REMOTE = {(0xFB, a, i) for a, i, b, j in WATCH_PAIRS} | \
                {(0xE0, b, j) for a, i, b, j in WATCH_PAIRS}
-# Focused comparison: F0 function 10, address 316, index 7 vs E0 8000/5.
 FOCUS_F0 = (10, 316, 7)
 FOCUS_E0 = (8000, 5)
 FOCUS_HISTORY = 120
@@ -138,7 +137,7 @@ def setup_mqtt():
 
 
 def cross_change(device, reg, old, new, now):
-    """Temporal proximity, not evidence of identical physical quantities."""
+    """Temporal proximity only, not a proof of sensor identity."""
     while cross_events and now - cross_events[0]['time'] > CROSS_WINDOW:
         cross_events.popleft()
     item = dict(device=device, reg=reg, old=old, new=new, time=now, used=set())
@@ -433,22 +432,16 @@ def current_value(slave, addr, index):
 
 
 def focus_analysis():
-    """One-to-one chronological matching of focused transitions, not all cross pairs.
-
-    The selected delay window is still vulnerable to periodic polling; results
-    are exploratory. We do not fit a scale from only a handful of samples.
-    """
-    f0 = list(focus_f0)
-    e0 = list(focus_e0)
-    f0_value = last_data.get((FOCUS_F0[0], FOCUS_F0[1]))
-    f0_value = f0_value[FOCUS_F0[2]] if f0_value and len(f0_value) > FOCUS_F0[2] else 'N/A'
+    """One-to-one matching of focused changes. Results remain exploratory."""
+    f0, e0 = list(focus_f0), list(focus_e0)
+    f0_values = last_data.get((FOCUS_F0[0], FOCUS_F0[1]))
+    f0_value = f0_values[FOCUS_F0[2]] if f0_values and len(f0_values) > FOCUS_F0[2] else 'N/A'
     e0_value = current_value(0xE0, *FOCUS_E0)
     log.info('FOCUSED F0/E0 ANALYSIS F0=10/316/7 VALUE=%s E0=8000/5 VALUE=%s '
              'F0_CHANGES=%s E0_CHANGES=%s HISTORY=%s/%s',
              f0_value, e0_value, focus_f0_total, focus_e0_total, len(f0), len(e0))
     for width in FOCUS_WINDOWS:
-        used = set()
-        matches = []
+        used, matches = set(), []
         for t, old, new in f0:
             candidates = [(abs(te-t), idx, te, oe, ne) for idx, (te, oe, ne) in enumerate(e0)
                           if idx not in used and abs(te-t) <= width]
@@ -469,9 +462,31 @@ def focus_analysis():
             examples = ','.join(f'F0:{old}->{new}/E0:{oe}->{ne}@{delay:+.3f}s'
                                 for delay, old, new, oe, ne in matches[-3:])
             log.info('FOCUS TRANSITIONS %s', examples)
-    # Compare observed current values without claiming an established scale.
     if isinstance(f0_value, int) and e0_value != 'N/A':
         log.info('FOCUS CURRENT OFFSET E0_MINUS_F0=%s', int(e0_value)-f0_value)
+
+
+def print_known_sensor_values():
+    """Values from previous author's YAML; names not independently verified."""
+    sensors = (
+        ('Ambient temperature', 10, 300, 2, 1, 'C'),
+        ('Outlet temperature', 10, 300, 3, 1, 'C'),
+        ('Return temperature', 10, 316, 13, 1, 'C'),
+        ('Water inlet pressure', 10, 332, 3, 10, 'bar'),
+        ('Water outlet pressure', 10, 332, 4, 10, 'bar'),
+        ('Water flow', 10, 332, 5, 10, 'm3/h'),
+    )
+    log.info('KNOWN SENSOR VALUES (unverified labels from previous YAML)')
+    with mqtt_lock:
+        snapshot = dict(last_data)
+    for name, func, addr, index, divisor, unit in sensors:
+        values = snapshot.get((func, addr))
+        if values is None or index >= len(values):
+            log.info('SENSOR=%s F0=%s/%s[%s] RAW=N/A VALUE=N/A', name, func, addr, index)
+            continue
+        raw = values[index]
+        log.info('SENSOR=%s F0=%s/%s[%s] RAW=%s VALUE=%.1f %s',
+                 name, func, addr, index, raw, raw/divisor, unit)
 
 
 def print_statistics():
@@ -547,6 +562,7 @@ def print_statistics():
                  100*entry['same_direction']/n, 100*entry['same_delta']/n,
                  entry['min_delay'], entry['delay_sum']/n, entry['max_delay'])
     focus_analysis()
+    print_known_sensor_values()
     with mqtt_lock:
         connected = mqtt_connected
     log.info('MQTT CONNECTED=%s PUBLISH_ERRORS=%s', connected, stats['mqtt_errors'])
