@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.19 EXPERIMENTAL CONTROL. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.20 EXPERIMENTAL CONTROL. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.19'
+VERSION = '2.6.20'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -48,7 +48,6 @@ try:
     MQTT_PORT = int(opts.get('mqtt_port', MQTT_PORT))
     MQTT_USER = opts.get('mqtt_user', '')
     MQTT_PASSWORD = opts.get('mqtt_password', '')
-    # Explicit opt-in in /data/options.json; never enabled by default.
     EXPERIMENTAL_WRITE_ENABLED = opts.get('experimental_write_enabled', False) is True
     log.info('Настройки MQTT загружены')
 except (OSError, ValueError, TypeError) as exc:
@@ -83,26 +82,16 @@ control_last_change = {}
 control_events = deque(maxlen=40)
 trace_counts = defaultdict(int)
 fb2000_writes = deque(maxlen=30)
-command_lock = threading.RLock()
-command_pending = {}
-command_last = {}
-command_fault = False
-arm_until = 0.0
-queued_write = None
-write_ready = False
-write_attempted = False
-write_inflight = False
-ARM_SECONDS = 15.0
-QUEUE_SECONDS = 5.0
-# Initial active experiment is deliberately limited to OFF (2001=0).
-
-COMMAND_DUPLICATE_WINDOW = 30.0
-COMMAND_OBSERVE_TIMEOUT = 120.0
-# Timing analysis is observational only, not a permission to transmit.
-last_frame_end = None
-bus_gaps = deque(maxlen=2000)
-BUS_REPORT_INTERVAL = 60.0
-last_bus_report = time.monotonic()
+control_guard_lock = threading.RLock()
+control_armed_until = 0.0
+control_job = None
+control_fault = False
+control_attempts = 0
+control_last_command = {}
+CONTROL_ARM_TTL = 15.0
+CONTROL_QUEUE_TTL = 5.0
+CONTROL_VERIFY_TIMEOUT = 120.0
+CONTROL_DUP_WINDOW = 30.0
 
 
 
@@ -190,7 +179,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
         log.info('MQTT: подключение установлено')
         for topic in ('GHP/control/test', 'GHP/control/arm', 'GHP/set/240/2001', 'GHP/set/240/2004'):
             result = client.subscribe(topic, qos=1)
-            log.info('MQTT DRY RUN SUBSCRIBE topic=%s result=%s', topic, result)
+            log.info('CONTROL SUBSCRIBE TOPIC=%s RESULT=%s', topic, result)
         for (func, addr), values in cached:
             publish(func, addr, values)
         republish_diagnostics()
@@ -199,160 +188,133 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, message):
-    global queued_write, write_ready, write_attempted, arm_until
+    global control_armed_until, control_job
     topic = message.topic
     if message.retain:
-        log.warning('MQTT DRY RUN ignored retained topic=%s', topic)
+        log.warning('CONTROL REJECT RETAINED TOPIC=%s', topic)
         return
     try:
-        text = message.payload.decode('utf-8').strip()
+        payload = message.payload.decode('utf-8').strip()
     except UnicodeDecodeError:
-        log.warning('MQTT DRY RUN invalid UTF-8 topic=%s', topic)
+        log.warning('CONTROL REJECT INVALID UTF8 TOPIC=%s', topic)
+        return
+    now = time.monotonic()
+    if topic == 'GHP/control/test':
+        log.info('MQTT TEST RECEIVED COMMAND=%s (dry run; NO SERIAL WRITE)', payload[:80])
         return
     if topic == 'GHP/control/arm':
-        global arm_until
-        with command_lock:
-            arm_until = 0.0
-            if text == 'ARM_OFF_ONCE' and EXPERIMENTAL_WRITE_ENABLED and not command_fault:
-                arm_until = time.monotonic() + ARM_SECONDS
-                log.warning('EXPERIMENTAL ARM ACTIVE for %.0fs: only F0/2001=0; single attempt', ARM_SECONDS)
-            else:
+        with control_guard_lock:
+            if control_job is not None:
+                log.warning('CONTROL ARM DENIED BUSY STATE=%s', control_job['state'])
+            elif control_armed_until > now:
+                log.warning('CONTROL ARM DENIED ALREADY ARMED (expires in %.1fs)', control_armed_until - now)
+            elif control_fault or not EXPERIMENTAL_WRITE_ENABLED or payload != 'ARM_OFF_ONCE':
                 log.warning('EXPERIMENTAL ARM DENIED (disabled, invalid token, or fault)')
-        return
-    if topic == 'GHP/control/test':
-        if text.upper() in ('ON', 'OFF'):
-            log.info('MQTT TEST RECEIVED COMMAND=%s (dry run; NO SERIAL WRITE)', text.upper())
-        else:
-            log.warning('MQTT TEST invalid command=%r', text[:80])
+            else:
+                control_armed_until = now + CONTROL_ARM_TTL
+                log.warning('CONTROL ARM ACCEPTED TTL=%.0fs; OFF ONCE ONLY', CONTROL_ARM_TTL)
         return
     targets = {'GHP/set/240/2001': (2001, 1, 0, 1),
                'GHP/set/240/2004': (2004, 4, 8, 55)}
     if topic not in targets:
         return
     addr, index, minimum, maximum = targets[topic]
-    if not text or len(text) > 5 or not text.isascii() or not text.isdecimal():
-        log.warning('MQTT DRY RUN REJECT topic=%s payload=%r', topic, text[:80])
+    if not payload or len(payload) > 5 or not payload.isascii() or not payload.isdecimal():
+        log.warning('CONTROL REJECT BAD PAYLOAD TOPIC=%s', topic)
         return
-    value = int(text)
+    value = int(payload)
     if not minimum <= value <= maximum:
-        log.warning('MQTT DRY RUN REJECT topic=%s value=%s allowed=%s..%s',
-                    topic, value, minimum, maximum)
+        log.warning('CONTROL REJECT RANGE ADDR=%s VALUE=%s', addr, value)
         return
-    now = time.monotonic()
-    with command_lock:
-        if command_fault:
-            log.warning('MQTT DRY RUN BLOCKED fault latch active addr=%s', addr)
+    with control_guard_lock:
+        if control_fault:
+            log.warning('CONTROL BLOCKED FAULT ADDR=%s', addr)
             return
-        previous = command_last.get(addr)
-        if previous and previous[0] == value and now - previous[1] < COMMAND_DUPLICATE_WINDOW:
-            log.info('MQTT DRY RUN DUPLICATE IGNORED ADDR=%s VALUE=%s', addr, value)
+        if control_job is not None:
+            log.warning('CONTROL BUSY STATE=%s PENDING=%s REQUESTED=%s',
+                        control_job['state'], control_job['value'], value)
             return
-        pending_item = command_pending.get(addr)
-        if pending_item and now - pending_item['time'] < COMMAND_OBSERVE_TIMEOUT:
-            log.warning('MQTT DRY RUN BUSY ADDR=%s pending=%s requested=%s',
-                        addr, pending_item['value'], value)
+        prev = control_last_command.get(addr)
+        if prev and prev[0] == value and now - prev[1] < CONTROL_DUP_WINDOW:
+            log.info('CONTROL DUPLICATE IGNORED ADDR=%s VALUE=%s', addr, value)
             return
         with mqtt_lock:
-            current = last_data.get((3, 2000))
-            observed = current[index] if current is not None and len(current) > index else None
+            data = last_data.get((3, 2000))
+            observed = data[index] if data is not None and len(data) > index else None
         if observed == value:
-            log.info('MQTT DRY RUN ALREADY SET ADDR=%s VALUE=%s (no action)', addr, value)
+            log.info('CONTROL ALREADY SET ADDR=%s VALUE=%s', addr, value)
             return
         frame = struct.pack('>BBHH', 0xF0, 0x06, addr, value)
         frame += crc16(frame).to_bytes(2, 'little')
-        command_pending[addr] = {'value': value, 'time': now}
-        # Arming is consumed by exactly one OFF command, never by temperature commands.
-        if EXPERIMENTAL_WRITE_ENABLED and now < arm_until and addr == 2001 and value == 0:
-            queued_write = {'frame': frame, 'time': now, 'addr': addr, 'value': value}
-            write_ready = False
-            write_attempted = False
-            arm_until = 0.0
-            log.warning('EXPERIMENTAL WRITE QUEUED ADDR=2001 VALUE=0; awaiting F0/2000 response; no retry')
-        command_last[addr] = (value, now)
-    log.info('MQTT DRY RUN COMMAND ADDR=%s VALUE=%s FRAME=%s CRC_OK=%s OBSERVED=%s SERIAL_WRITE=DISABLED',
-             addr, value, frame.hex(' '), crc_ok(frame), observed if observed is not None else 'N/A')
+        control_last_command[addr] = (value, now)
+        live = (EXPERIMENTAL_WRITE_ENABLED and now < control_armed_until
+                and addr == 2001 and value == 0)
+        control_armed_until = 0.0
+        control_job = {'addr': addr, 'index': index, 'value': value,
+                       'frame': frame, 'created': now, 'state': 'QUEUED' if live else 'DRY_RUN',
+                       'sent_at': None, 'ready': False}
+        log.warning('CONTROL %s ADDR=%s VALUE=%s FRAME=%s CRC_OK=%s OBSERVED=%s',
+                    'QUEUED FOR SINGLE WRITE' if live else 'DRY RUN',
+                    addr, value, frame.hex(' '), crc_ok(frame), observed)
 
 
-def experimental_write_tick(ser):
-    global queued_write, write_ready, write_attempted, write_inflight, command_fault
-    with command_lock:
-        item = queued_write
-        if item is None:
+def control_observe(index, value):
+    global control_job
+    with control_guard_lock:
+        job = control_job
+        if job is None or job['index'] != index:
             return
-        now = time.monotonic()
-        if now - item['time'] > QUEUE_SECONDS:
-            log.warning('EXPERIMENTAL WRITE CANCELLED queue timeout (no transmission)')
-            queued_write = None
-            write_ready = False
+        if value == job['value']:
+            log.warning('CONTROL STATE MATCH ADDR=%s VALUE=%s PRIOR_STATE=%s (causality unproven)',
+                        job['addr'], value, job['state'])
+            control_job = None
+        else:
+            log.info('CONTROL STATE DIFFERENT ADDR=%s EXPECTED=%s ACTUAL=%s',
+                     job['addr'], job['value'], value)
+
+
+def control_tick(ser):
+    global control_job, control_fault, control_attempts
+    now = time.monotonic()
+    with control_guard_lock:
+        job = control_job
+        if job is None:
             return
-        if not write_ready or write_attempted or command_fault:
+        state = job['state']
+        if state == 'QUEUED' and now - job['created'] > CONTROL_QUEUE_TTL:
+            log.warning('CONTROL QUEUE EXPIRED; NO TRANSMISSION')
+            control_job = None
             return
-        # This is NOT collision-free arbitration. It merely follows a valid read response.
-        frame = item['frame']
-        write_attempted = True
-        queued_write = None
-        write_ready = False
+        if state == 'DRY_RUN' and now - job['created'] >= CONTROL_VERIFY_TIMEOUT:
+            log.info('CONTROL DRY RUN EXPIRED (no transmission)')
+            control_job = None
+            return
+        if state == 'SENT' and now - job['sent_at'] >= CONTROL_VERIFY_TIMEOUT:
+            control_fault = True
+            log.error('CONTROL VERIFY TIMEOUT; LOCKED UNTIL RESTART; OUTCOME UNKNOWN')
+            control_job = None
+            return
+        if state != 'QUEUED' or not job['ready'] or control_fault:
+            return
+        # Exactly one attempt. A preceding response is not collision-free bus arbitration.
+        job['state'] = 'ATTEMPTING'
+        control_attempts += 1
+        frame = job['frame']
     try:
         n = ser.write(frame)
         if n != len(frame):
             raise serial.SerialException('short write %s/%s' % (n, len(frame)))
-        with command_lock:
-            write_inflight = True
-        log.warning('EXPERIMENTAL SERIAL WRITE ATTEMPTED ADDR=2001 VALUE=0 BYTES=%s HEX=%s (no retry; outcome unverified)', n, frame.hex(' '))
+        with control_guard_lock:
+            if control_job is job:
+                job['state'] = 'SENT'
+                job['sent_at'] = time.monotonic()
+        log.warning('CONTROL SERIAL WRITE ATTEMPT=%s BYTES=%s HEX=%s NO_RETRY=True',
+                    control_attempts, n, frame.hex(' '))
     except (serial.SerialException, OSError) as exc:
-        with command_lock:
-            command_fault = True
-            command_pending.clear()
-        log.error('EXPERIMENTAL WRITE FAILED: %s; commands locked until restart', exc)
-
-
-def command_guard_tick():
-    global command_fault, write_inflight
-    now = time.monotonic()
-    with command_lock:
-        for addr, item in list(command_pending.items()):
-            if now - item['time'] >= COMMAND_OBSERVE_TIMEOUT:
-                del command_pending[addr]
-                if write_inflight and addr == 2001:
-                    command_fault = True
-                    write_inflight = False
-                    log.error('EXPERIMENTAL VERIFY TIMEOUT ADDR=%s VALUE=%s; command lock until restart (outcome unknown)', addr, item['value'])
-                else:
-                    log.info('MQTT DRY RUN EXPIRED ADDR=%s VALUE=%s (no transmission; not a device failure)',
-                             addr, item['value'])
-
-
-def command_observe(index, value):
-    global write_inflight
-    addr = 2001 if index == 1 else 2004
-    with command_lock:
-        item = command_pending.get(addr)
-        if item is not None:
-            if item['value'] == value:
-                del command_pending[addr]
-                if addr == 2001 and write_inflight:
-                    write_inflight = False
-                    log.warning('EXPERIMENTAL OBSERVED TARGET STATE after write; causality not proven')
-                log.info('MQTT DRY RUN STATE MATCH ADDR=%s VALUE=%s (external change; NOT command success)', addr, value)
-            else:
-                log.info('MQTT DRY RUN STATE DIFFERENT ADDR=%s EXPECTED=%s OBSERVED=%s', addr, item['value'], value)
-
-
-def bus_timing_report():
-    global last_bus_report
-    now = time.monotonic()
-    if now - last_bus_report < BUS_REPORT_INTERVAL:
-        return
-    last_bus_report = now
-    samples = sorted(bus_gaps)
-    if not samples:
-        log.info('BUS TIMING NO SAMPLES')
-        return
-    def percentile(p):
-        return samples[min(len(samples)-1, int((len(samples)-1)*p))]
-    log.info('BUS TIMING OBSERVED_GAPS N=%s MIN=%.4fs P50=%.4fs P95=%.4fs MAX=%.4fs (USB READ TIMESTAMPS; NOT BUS IDLE GUARANTEE)',
-             len(samples), samples[0], percentile(.5), percentile(.95), samples[-1])
-    log.info('BUS TIMING PASSIVE ONLY: NO TRANSMISSION; USB BUFFERING PREVENTS RELIABLE ARBITRATION')
+        with control_guard_lock:
+            control_fault = True
+            control_job = None
+        log.error('CONTROL WRITE FAILED: %s; LOCKED UNTIL RESTART', exc)
 
 
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
@@ -432,7 +394,7 @@ def process_register(func, addr, values):
                 if key in ((10, 1000), (3, 2000)):
                     control_change(func, addr, i, before, after)
                     if key == (3, 2000) and i in (1, 4):
-                        command_observe(i, after)
+                        control_observe(i, after)
                 elif not CONTROL_TRACE:
                     log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s', func, addr, i, before, after)
                 if key in F0_WATCH:
@@ -559,10 +521,9 @@ def handle_response(packet):
     if slave == 0xF0:
         process_register(3, req['addr'], values)
         if req['addr'] == 2000:
-            global write_ready
-            with command_lock:
-                if queued_write is not None and time.monotonic() - queued_write['time'] <= QUEUE_SECONDS:
-                    write_ready = True
+            with control_guard_lock:
+                if control_job is not None and control_job['state'] == 'QUEUED':
+                    control_job['ready'] = True
 
 
 def handle_exception(packet):
@@ -680,15 +641,9 @@ def decode_buffer(buf):
             if slave == 0xF0 and ack_addr in (1000, 2000):
                 log.info('CONTROL TRACE ACK16 F0 ADDR=%s COUNT=%s', ack_addr, ack_count)
             elif slave == 0xFB and ack_addr == 2000:
-                recent = [(t, n) for t, n, v in fb2000_writes
-                          if 0 <= now - t <= 5.0 and n == ack_count]
-                age = f'{now - recent[-1][0]:.3f}s' if recent else 'N/A'
-                log.info('CONTROL TRACE ACK16 FB ADDR=2000 COUNT=%s NEAREST_WRITE_AGE=%s (association unverified)', ack_count, age)
                 log.info('FB2000 RAW ACK16 CRC_OK=%s HEX=%s', crc_ok(packet), packet.hex(' '))
-            elif slave == 0xFB:
-                log.info('FB RAW ACK16 OTHER ADDR=%s COUNT=%s HEX=%s', ack_addr, ack_count, packet.hex(' '))
         elif kind == 'exception16' and slave == 0xFB:
-            log.warning('FB RAW EXCEPTION16 CODE=%s CRC_OK=%s HEX=%s', packet[2], crc_ok(packet), packet.hex(' '))
+            log.warning('FB RAW EXCEPTION16 CODE=%s HEX=%s', packet[2], packet.hex(' '))
         elif kind == 'request03' and slave == 0xF0:
             addr, count = struct.unpack('>HH', packet[2:6])
             add_request(slave, addr, count)
@@ -877,9 +832,9 @@ def open_serial():
 
 
 def main():
-    global command_fault, last_frame_end
+    global control_fault
     log.info('GHP-MM08 MQTT Bridge v%s', VERSION)
-    log.warning('EXPERIMENTAL WRITE ENABLED=%s; one-shot OFF only; shared RS485 bus has collision risk', EXPERIMENTAL_WRITE_ENABLED)
+    log.warning('EXPERIMENTAL WRITE ENABLED=%s; manual ARM, single OFF only; shared RS485 collision risk', EXPERIMENTAL_WRITE_ENABLED)
     setup_mqtt()
     ser = open_serial()
     try:
@@ -887,32 +842,25 @@ def main():
             try:
                 waiting = ser.in_waiting
                 if waiting:
-                    received_at = time.monotonic()
-                    if last_frame_end is not None:
-                        bus_gaps.append(max(0., received_at - last_frame_end))
                     data = ser.read(min(waiting, 4096))
-                    last_frame_end = time.monotonic()
                     stats['rx_bytes'] += len(data)
                     rx.extend(data)
                     decode_buffer(rx)
-                    experimental_write_tick(ser)
+                    control_tick(ser)
                     if len(rx) > MAX_BUFFER:
                         stats['overflows'] += 1
                         rx.clear()
                         pending.clear()
                         log.warning('Serial buffer overflow: reset')
                 expire_requests()
-                command_guard_tick()
-                experimental_write_tick(ser)
-                bus_timing_report()
+                control_tick(ser)
                 print_statistics()
                 time.sleep(READ_DELAY)
             except (serial.SerialException, OSError) as exc:
                 stats['serial_errors'] += 1
-                with command_lock:
-                    command_fault = True
-                    command_pending.clear()
-                log.error('Serial error: %s; MQTT DRY RUN guard latched until restart', exc)
+                with control_guard_lock:
+                    control_fault = True
+                log.error('Serial error: %s; CONTROL LOCKED', exc)
                 try:
                     ser.close()
                 except Exception:
