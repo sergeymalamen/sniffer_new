@@ -19,9 +19,11 @@ options:
   mqtt_port: 1883
   mqtt_user: ""
   mqtt_password: ""
+  experimental_write_enabled: false
 
 schema:
   mqtt_host: str
   mqtt_port: int
   mqtt_user: str
   mqtt_password: password
+  experimental_write_enabled: bool
