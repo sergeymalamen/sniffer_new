@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.22 EXPERIMENTAL CONTROL. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.24 EXPERIMENTAL CONTROL. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.23'
+VERSION = '2.6.24'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -84,11 +84,12 @@ trace_counts = defaultdict(int)
 fb2000_writes = deque(maxlen=30)
 control_guard_lock = threading.RLock()
 control_armed_until = 0.0
+control_arm_value = None
 control_job = None
 control_fault = False
 control_attempts = 0
-control_2000_last_response = None
 control_2000_last_request = None
+control_2000_last_response = None
 control_last_command = {}
 CONTROL_ARM_TTL = 15.0
 CONTROL_QUEUE_TTL = 15.0
@@ -111,21 +112,19 @@ def control_change(func, addr, index, before, after):
 
 def control_report():
     with control_guard_lock:
-        remaining = max(0., control_armed_until - time.monotonic())
-        job_state = control_job['state'] if control_job else 'NONE'
-        fault = control_fault
-    log.info('CONTROL ARM STATUS REMAINING=%.1fs ARMED=%s FAULT=%s JOB=%s WRITE_ENABLED=%s',
-             remaining, remaining > 0, fault, job_state, EXPERIMENTAL_WRITE_ENABLED)
+        remaining = max(0., control_armed_until-time.monotonic())
+        log.info('CONTROL ARM STATUS REMAINING=%.1fs VALUE=%s FAULT=%s JOB=%s WRITE_ENABLED=%s',
+                 remaining, control_arm_value, control_fault,
+                 control_job['state'] if control_job else 'NONE', EXPERIMENTAL_WRITE_ENABLED)
+    log.info('CONTROL F0/2000 COUNTS REQUESTS=%s RESPONSES=%s EXCEPTIONS=%s TIMEOUTS=%s LAST_REQUEST_AGE=%s LAST_RESPONSE_AGE=%s',
+             *(requests[2000][k] for k in ('requests', 'responses', 'exceptions', 'timeouts')),
+             f'{time.monotonic()-control_2000_last_request:.1f}s' if control_2000_last_request is not None else 'NEVER',
+             f'{time.monotonic()-control_2000_last_response:.1f}s' if control_2000_last_response is not None else 'NEVER')
     log.info('CONTROL REGISTER WATCH (passive)')
     for func, addr in ((10, 1000), (3, 2000)):
         values = last_data.get((func, addr))
         log.info('CONTROL F0 FUNC=%s ADDR=%s VALUES=%s',
                  func, addr, values if values is not None else 'N/A')
-    log.info('CONTROL F0/2000 COUNTS REQUESTS=%s RESPONSES=%s EXCEPTIONS=%s TIMEOUTS=%s '
-             'LAST_REQUEST_AGE=%s LAST_RESPONSE_AGE=%s',
-             *(requests[2000][k] for k in ('requests','responses','exceptions','timeouts')),
-             f'{time.monotonic()-control_2000_last_request:.1f}s' if control_2000_last_request is not None else 'NEVER',
-             f'{time.monotonic()-control_2000_last_response:.1f}s' if control_2000_last_response is not None else 'NEVER')
     log.info('CONTROL TRACE COUNTS %s', dict(trace_counts))
     for when, func, addr, index, before, after, delta in list(control_events)[-8:]:
         log.info('CONTROL RECENT AGE=%.1fs F0=%s/%s[%s] %s->%s INTERVAL=%s',
@@ -201,7 +200,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, message):
-    global control_armed_until, control_job
+    global control_armed_until, control_arm_value, control_job
     topic = message.topic
     if message.retain:
         log.warning('CONTROL REJECT RETAINED TOPIC=%s', topic)
@@ -216,29 +215,28 @@ def on_message(client, userdata, message):
         log.info('MQTT TEST RECEIVED COMMAND=%s (dry run; NO SERIAL WRITE)', payload[:80])
         return
     if topic == 'GHP/control/arm':
+        requested = {'ARM_OFF_ONCE': 0, 'ARM_ON_ONCE': 1}.get(payload)
         log.warning('CONTROL ARM RECEIVED TOKEN_VALID=%s LENGTH=%s RETAINED=False',
-                    payload == 'ARM_OFF_ONCE', len(payload))
+                    requested is not None, len(payload))
         with control_guard_lock:
             log.info('CONTROL ARM BEFORE REMAINING=%.1fs FAULT=%s WRITE_ENABLED=%s JOB=%s',
-                     max(0., control_armed_until - now), control_fault,
-                     EXPERIMENTAL_WRITE_ENABLED,
+                     max(0., control_armed_until-now), control_fault, EXPERIMENTAL_WRITE_ENABLED,
                      control_job['state'] if control_job else 'NONE')
             if control_job is not None:
                 log.warning('CONTROL ARM DENIED BUSY STATE=%s', control_job['state'])
             elif control_armed_until > now:
-                log.warning('CONTROL ARM DENIED ALREADY ARMED (expires in %.1fs)', control_armed_until - now)
-            elif control_fault or not EXPERIMENTAL_WRITE_ENABLED or payload != 'ARM_OFF_ONCE':
+                log.warning('CONTROL ARM DENIED ALREADY ARMED (expires in %.1fs)', control_armed_until-now)
+            elif control_fault or not EXPERIMENTAL_WRITE_ENABLED or requested is None:
                 reasons = []
-                if control_fault:
-                    reasons.append('FAULT_LOCKED')
-                if not EXPERIMENTAL_WRITE_ENABLED:
-                    reasons.append('WRITE_DISABLED')
-                if payload != 'ARM_OFF_ONCE':
-                    reasons.append('INVALID_TOKEN')
+                if control_fault: reasons.append('FAULT_LOCKED')
+                if not EXPERIMENTAL_WRITE_ENABLED: reasons.append('WRITE_DISABLED')
+                if requested is None: reasons.append('INVALID_TOKEN')
                 log.warning('EXPERIMENTAL ARM DENIED REASONS=%s', ','.join(reasons))
             else:
+                control_arm_value = requested
                 control_armed_until = now + CONTROL_ARM_TTL
-                log.warning('CONTROL ARM ACCEPTED TTL=%.0fs; OFF ONCE ONLY', CONTROL_ARM_TTL)
+                log.warning('CONTROL ARM ACCEPTED TTL=%.0fs; %s ONCE ONLY',
+                            CONTROL_ARM_TTL, 'ON' if requested else 'OFF')
         return
     targets = {'GHP/set/240/2001': (2001, 1, 0, 1),
                'GHP/set/240/2004': (2004, 4, 8, 55)}
@@ -273,28 +271,27 @@ def on_message(client, userdata, message):
         frame = struct.pack('>BBHH', 0xF0, 0x06, addr, value)
         frame += crc16(frame).to_bytes(2, 'little')
         control_last_command[addr] = (value, now)
-        arm_remaining = max(0., control_armed_until - now)
-        live = (EXPERIMENTAL_WRITE_ENABLED and now < control_armed_until
-                and addr == 2001 and value == 0)
-        if not live:
+        arm_remaining = max(0., control_armed_until-now)
+        live = (EXPERIMENTAL_WRITE_ENABLED and arm_remaining > 0
+                and addr == 2001 and value == control_arm_value)
+        if live:
+            log.warning('CONTROL LIVE ELIGIBLE ARM_REMAINING=%.1fs VALUE=%s (single attempt only)',
+                        arm_remaining, value)
+        else:
             reasons = []
-            if not EXPERIMENTAL_WRITE_ENABLED:
-                reasons.append('WRITE_DISABLED')
-            if arm_remaining <= 0:
-                reasons.append('ARM_NOT_ACTIVE_OR_EXPIRED')
-            if addr != 2001 or value != 0:
-                reasons.append('NOT_SINGLE_OFF_COMMAND')
+            if not EXPERIMENTAL_WRITE_ENABLED: reasons.append('WRITE_DISABLED')
+            if arm_remaining <= 0: reasons.append('ARM_NOT_ACTIVE_OR_EXPIRED')
+            if addr != 2001: reasons.append('NOT_POWER_REGISTER')
+            if value != control_arm_value: reasons.append('ARM_VALUE_MISMATCH')
             log.warning('CONTROL DRY RUN REASONS=%s ARM_REMAINING=%.1fs ADDR=%s VALUE=%s',
                         ','.join(reasons), arm_remaining, addr, value)
-        else:
-            log.warning('CONTROL LIVE ELIGIBLE ARM_REMAINING=%.1fs (single attempt only)', arm_remaining)
         control_armed_until = 0.0
+        control_arm_value = None
         control_job = {'addr': addr, 'index': index, 'value': value,
                        'frame': frame, 'created': now, 'state': 'QUEUED' if live else 'DRY_RUN',
                        'sent_at': None, 'ready': False,
                        'req_at_queue': requests[2000]['requests'],
-                       'resp_at_queue': requests[2000]['responses'],
-                       'last_response_at_queue': control_2000_last_response}
+                       'resp_at_queue': requests[2000]['responses']}
         log.warning('CONTROL %s ADDR=%s VALUE=%s FRAME=%s CRC_OK=%s OBSERVED=%s',
                     'QUEUED FOR SINGLE WRITE' if live else 'DRY RUN',
                     addr, value, frame.hex(' '), crc_ok(frame), observed)
@@ -324,10 +321,8 @@ def control_tick(ser):
             return
         state = job['state']
         if state == 'QUEUED' and now - job['created'] > CONTROL_QUEUE_TTL:
-            last_age = (now - control_2000_last_response
-                        if control_2000_last_response is not None else None)
-            log.warning('CONTROL QUEUE DIAG READY=%s AGE=%.2fs F0_2000_REQUESTS_DELTA=%s '
-                        'RESPONSES_DELTA=%s LAST_RESPONSE_AGE=%s FAULT=%s',
+            last_age = (now-control_2000_last_response if control_2000_last_response is not None else None)
+            log.warning('CONTROL QUEUE DIAG READY=%s AGE=%.2fs F0_2000_REQUESTS_DELTA=%s RESPONSES_DELTA=%s LAST_RESPONSE_AGE=%s FAULT=%s',
                         job['ready'], now-job['created'],
                         requests[2000]['requests']-job['req_at_queue'],
                         requests[2000]['responses']-job['resp_at_queue'],
@@ -578,9 +573,9 @@ def handle_response(packet):
             control_2000_last_response = time.monotonic()
             with control_guard_lock:
                 if control_job is not None and control_job['state'] == 'QUEUED':
-                        control_job['ready'] = True
-                        log.warning('CONTROL QUEUE READY FROM F0/2000 RESPONSE AGE=%.2fs',
-                                    time.monotonic()-control_job['created'])
+                    control_job['ready'] = True
+                    log.warning('CONTROL QUEUE READY FROM F0/2000 RESPONSE AGE=%.2fs',
+                                time.monotonic()-control_job['created'])
 
 
 def handle_exception(packet):
@@ -891,7 +886,8 @@ def open_serial():
 def main():
     global control_fault
     log.info('GHP-MM08 MQTT Bridge v%s', VERSION)
-    log.warning('EXPERIMENTAL WRITE ENABLED=%s; manual ARM, single OFF only; shared RS485 collision risk', EXPERIMENTAL_WRITE_ENABLED)
+    log.info('CONTROL_QUEUE_TTL=%.1f seconds ARM_TTL=%.1f seconds', CONTROL_QUEUE_TTL, CONTROL_ARM_TTL)
+    log.warning('EXPERIMENTAL WRITE ENABLED=%s; manual ARM, single ON/OFF only; shared RS485 collision risk', EXPERIMENTAL_WRITE_ENABLED)
     setup_mqtt()
     ser = open_serial()
     try:
