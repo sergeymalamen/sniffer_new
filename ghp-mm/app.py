@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.21 EXPERIMENTAL CONTROL. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.22 EXPERIMENTAL CONTROL. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.21'
+VERSION = '2.6.22'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -87,6 +87,8 @@ control_armed_until = 0.0
 control_job = None
 control_fault = False
 control_attempts = 0
+control_2000_last_response = None
+control_2000_last_request = None
 control_last_command = {}
 CONTROL_ARM_TTL = 15.0
 CONTROL_QUEUE_TTL = 5.0
@@ -109,7 +111,7 @@ def control_change(func, addr, index, before, after):
 
 def control_report():
     with control_guard_lock:
-        remaining = max(0.0, control_armed_until - time.monotonic())
+        remaining = max(0., control_armed_until - time.monotonic())
         job_state = control_job['state'] if control_job else 'NONE'
         fault = control_fault
     log.info('CONTROL ARM STATUS REMAINING=%.1fs ARMED=%s FAULT=%s JOB=%s WRITE_ENABLED=%s',
@@ -119,6 +121,11 @@ def control_report():
         values = last_data.get((func, addr))
         log.info('CONTROL F0 FUNC=%s ADDR=%s VALUES=%s',
                  func, addr, values if values is not None else 'N/A')
+    log.info('CONTROL F0/2000 COUNTS REQUESTS=%s RESPONSES=%s EXCEPTIONS=%s TIMEOUTS=%s '
+             'LAST_REQUEST_AGE=%s LAST_RESPONSE_AGE=%s',
+             *(requests[2000][k] for k in ('requests','responses','exceptions','timeouts')),
+             f'{time.monotonic()-control_2000_last_request:.1f}s' if control_2000_last_request is not None else 'NEVER',
+             f'{time.monotonic()-control_2000_last_response:.1f}s' if control_2000_last_response is not None else 'NEVER')
     log.info('CONTROL TRACE COUNTS %s', dict(trace_counts))
     for when, func, addr, index, before, after, delta in list(control_events)[-8:]:
         log.info('CONTROL RECENT AGE=%.1fs F0=%s/%s[%s] %s->%s INTERVAL=%s',
@@ -213,7 +220,7 @@ def on_message(client, userdata, message):
                     payload == 'ARM_OFF_ONCE', len(payload))
         with control_guard_lock:
             log.info('CONTROL ARM BEFORE REMAINING=%.1fs FAULT=%s WRITE_ENABLED=%s JOB=%s',
-                     max(0.0, control_armed_until - now), control_fault,
+                     max(0., control_armed_until - now), control_fault,
                      EXPERIMENTAL_WRITE_ENABLED,
                      control_job['state'] if control_job else 'NONE')
             if control_job is not None:
@@ -266,7 +273,7 @@ def on_message(client, userdata, message):
         frame = struct.pack('>BBHH', 0xF0, 0x06, addr, value)
         frame += crc16(frame).to_bytes(2, 'little')
         control_last_command[addr] = (value, now)
-        arm_remaining = max(0.0, control_armed_until - now)
+        arm_remaining = max(0., control_armed_until - now)
         live = (EXPERIMENTAL_WRITE_ENABLED and now < control_armed_until
                 and addr == 2001 and value == 0)
         if not live:
@@ -280,12 +287,14 @@ def on_message(client, userdata, message):
             log.warning('CONTROL DRY RUN REASONS=%s ARM_REMAINING=%.1fs ADDR=%s VALUE=%s',
                         ','.join(reasons), arm_remaining, addr, value)
         else:
-            log.warning('CONTROL LIVE ELIGIBLE ARM_REMAINING=%.1fs (single attempt only)',
-                        arm_remaining)
+            log.warning('CONTROL LIVE ELIGIBLE ARM_REMAINING=%.1fs (single attempt only)', arm_remaining)
         control_armed_until = 0.0
         control_job = {'addr': addr, 'index': index, 'value': value,
                        'frame': frame, 'created': now, 'state': 'QUEUED' if live else 'DRY_RUN',
-                       'sent_at': None, 'ready': False}
+                       'sent_at': None, 'ready': False,
+                       'req_at_queue': requests[2000]['requests'],
+                       'resp_at_queue': requests[2000]['responses'],
+                       'last_response_at_queue': control_2000_last_response}
         log.warning('CONTROL %s ADDR=%s VALUE=%s FRAME=%s CRC_OK=%s OBSERVED=%s',
                     'QUEUED FOR SINGLE WRITE' if live else 'DRY RUN',
                     addr, value, frame.hex(' '), crc_ok(frame), observed)
@@ -315,6 +324,14 @@ def control_tick(ser):
             return
         state = job['state']
         if state == 'QUEUED' and now - job['created'] > CONTROL_QUEUE_TTL:
+            last_age = (now - control_2000_last_response
+                        if control_2000_last_response is not None else None)
+            log.warning('CONTROL QUEUE DIAG READY=%s AGE=%.2fs F0_2000_REQUESTS_DELTA=%s '
+                        'RESPONSES_DELTA=%s LAST_RESPONSE_AGE=%s FAULT=%s',
+                        job['ready'], now-job['created'],
+                        requests[2000]['requests']-job['req_at_queue'],
+                        requests[2000]['responses']-job['resp_at_queue'],
+                        f'{last_age:.2f}s' if last_age is not None else 'NEVER', control_fault)
             log.warning('CONTROL QUEUE EXPIRED; NO TRANSMISSION')
             control_job = None
             return
@@ -526,6 +543,9 @@ def expire_requests():
 
 
 def add_request(slave, addr, count):
+    global control_2000_last_request
+    if slave == 0xF0 and addr == 2000:
+        control_2000_last_request = time.monotonic()
     expire_requests()
     if len(pending) >= MAX_PENDING:
         req = pending.popleft()
@@ -536,6 +556,7 @@ def add_request(slave, addr, count):
 
 
 def handle_response(packet):
+    global control_2000_last_response
     slave = packet[0]
     count = packet[2] // 2
     values = struct.unpack(f'>{count}h', packet[3:-2])
@@ -554,9 +575,12 @@ def handle_response(packet):
     if slave == 0xF0:
         process_register(3, req['addr'], values)
         if req['addr'] == 2000:
+            control_2000_last_response = time.monotonic()
             with control_guard_lock:
                 if control_job is not None and control_job['state'] == 'QUEUED':
-                    control_job['ready'] = True
+                        control_job['ready'] = True
+                        log.warning('CONTROL QUEUE READY FROM F0/2000 RESPONSE AGE=%.2fs',
+                                    time.monotonic()-control_job['created'])
 
 
 def handle_exception(packet):
