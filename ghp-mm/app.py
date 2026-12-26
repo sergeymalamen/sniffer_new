@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.14 CONTROL TRACE. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.15 CONTROL TRACE. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.14'
+VERSION = '2.6.15'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -411,10 +411,10 @@ def identify_frame(buf):
     if buf[0] not in DEVICES:
         return 'invalid', 1, None
     func = buf[1]
-    if func == 0x83:
+    if func in (0x83, 0x90):
         if len(buf) < 5:
             return 'wait', 0, None
-        return ('valid', 5, 'exception03') if crc_ok(buf[:5]) else ('invalid', 1, None)
+        return ('valid', 5, 'exception03' if func == 0x83 else 'exception16') if crc_ok(buf[:5]) else ('invalid', 1, None)
     if func in (0x03, 0x04):
         if len(buf) < 3:
             return 'wait', 0, None
@@ -494,6 +494,7 @@ def decode_buffer(buf):
             elif slave == 0xFB and addr == 2000:
                 log.info('CONTROL TRACE WRITE16 DEVICE=FB ADDR=2000 COUNT=%s VALUES=%s', count, values)
                 fb2000_writes.append((now, count, values))
+                log.info('FB2000 RAW WRITE16 CRC_OK=%s HEX=%s', crc_ok(packet), packet.hex(' '))
             else:
                 log.info('CONTROL TRACE WRITE16 DEVICE=%02X ADDR=%s COUNT=%s',
                          slave, addr, count)
@@ -506,12 +507,19 @@ def decode_buffer(buf):
             trace_counts['ack16'] += 1
             if slave == 0xF0 and ack_addr in (1000, 2000):
                 log.info('CONTROL TRACE ACK16 F0 ADDR=%s COUNT=%s', ack_addr, ack_count)
+            elif slave == 0xFB and ack_addr != 2000:
+                log.info('FB RAW ACK16 OTHER ADDR=%s COUNT=%s HEX=%s',
+                         ack_addr, ack_count, packet.hex(' '))
             elif slave == 0xFB and ack_addr == 2000:
                 recent = [(t, n, v) for t, n, v in fb2000_writes
                           if 0 <= now - t <= 5.0 and n == ack_count]
                 age = f'{now - recent[-1][0]:.3f}s' if recent else 'N/A'
                 log.info('CONTROL TRACE ACK16 FB ADDR=2000 COUNT=%s NEAREST_WRITE_AGE=%s (association unverified)',
                          ack_count, age)
+                log.info('FB2000 RAW ACK16 CRC_OK=%s HEX=%s', crc_ok(packet), packet.hex(' '))
+        elif kind == 'exception16' and slave == 0xFB:
+            log.warning('FB RAW EXCEPTION16 CODE=%s CRC_OK=%s HEX=%s',
+                        packet[2], crc_ok(packet), packet.hex(' '))
         elif kind == 'request03' and slave == 0xF0:
             addr, count = struct.unpack('>HH', packet[2:6])
             add_request(slave, addr, count)
