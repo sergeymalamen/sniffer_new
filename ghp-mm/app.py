@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.11 CONTROL TRACE. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.12 CONTROL TRACE. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.11'
+VERSION = '2.6.12'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -163,11 +163,30 @@ def on_connect(client, userdata, flags, reason_code, properties):
         cached = list(last_data.items())
     if mqtt_connected:
         log.info('MQTT: подключение установлено')
+        result = client.subscribe('GHP/control/test', qos=1)
+        log.info('MQTT TEST subscribe GHP/control/test result=%s', result)
         for (func, addr), values in cached:
             publish(func, addr, values)
         republish_diagnostics()
     else:
         log.error('MQTT: ошибка подключения %s', reason_code)
+
+
+def on_message(client, userdata, message):
+    if message.topic != 'GHP/control/test':
+        return
+    if message.retain:
+        log.warning('MQTT TEST ignored retained message')
+        return
+    try:
+        command = message.payload.decode('utf-8').strip().upper()
+    except UnicodeDecodeError:
+        log.warning('MQTT TEST invalid UTF-8 payload')
+        return
+    if command in ('OFF', 'ON'):
+        log.info('MQTT TEST RECEIVED COMMAND=%s (dry run; NO SERIAL WRITE)', command)
+    else:
+        log.warning('MQTT TEST ignored command=%r; expected OFF or ON', command[:80])
 
 
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
@@ -183,6 +202,7 @@ def setup_mqtt():
                              client_id='ghp_mm08_dev', protocol=mqtt.MQTTv311)
     mqtt_client.on_connect = on_connect
     mqtt_client.on_disconnect = on_disconnect
+    mqtt_client.on_message = on_message
     if MQTT_USER:
         mqtt_client.username_pw_set(MQTT_USER, MQTT_PASSWORD)
     mqtt_client.reconnect_delay_set(min_delay=2, max_delay=30)
@@ -471,8 +491,7 @@ def decode_buffer(buf):
             if slave == 0xF0 and addr == 1000:
                 log.info('CONTROL TRACE WRITE16 F0 ADDR=1000 VALUES=%s', values)
             elif slave == 0xFB and addr == 2000:
-                log.info('CONTROL TRACE WRITE16 DEVICE=FB ADDR=2000 COUNT=%s VALUES=%s',
-                         count, values)
+                log.info('CONTROL TRACE WRITE16 DEVICE=FB ADDR=2000 COUNT=%s VALUES=%s', count, values)
             else:
                 log.info('CONTROL TRACE WRITE16 DEVICE=%02X ADDR=%s COUNT=%s',
                          slave, addr, count)
