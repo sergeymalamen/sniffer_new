@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.10 CONTROL TRACE. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.11 CONTROL TRACE. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.10'
+VERSION = '2.6.11'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -470,6 +470,9 @@ def decode_buffer(buf):
             trace_counts['write16'] += 1
             if slave == 0xF0 and addr == 1000:
                 log.info('CONTROL TRACE WRITE16 F0 ADDR=1000 VALUES=%s', values)
+            elif slave == 0xFB and addr == 2000:
+                log.info('CONTROL TRACE WRITE16 DEVICE=FB ADDR=2000 COUNT=%s VALUES=%s',
+                         count, values)
             else:
                 log.info('CONTROL TRACE WRITE16 DEVICE=%02X ADDR=%s COUNT=%s',
                          slave, addr, count)
