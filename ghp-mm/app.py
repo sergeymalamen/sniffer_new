@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.18 CONTROL TRACE. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.19 EXPERIMENTAL CONTROL. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.18'
+VERSION = '2.6.19'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -40,6 +40,7 @@ DIAG_REGISTERS = {
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
 log = logging.getLogger('GHP-MM08')
+EXPERIMENTAL_WRITE_ENABLED = False
 try:
     with open('/data/options.json', encoding='utf-8') as fh:
         opts = json.load(fh)
@@ -47,6 +48,8 @@ try:
     MQTT_PORT = int(opts.get('mqtt_port', MQTT_PORT))
     MQTT_USER = opts.get('mqtt_user', '')
     MQTT_PASSWORD = opts.get('mqtt_password', '')
+    # Explicit opt-in in /data/options.json; never enabled by default.
+    EXPERIMENTAL_WRITE_ENABLED = opts.get('experimental_write_enabled', False) is True
     log.info('Настройки MQTT загружены')
 except (OSError, ValueError, TypeError) as exc:
     log.warning('Настройки MQTT по умолчанию: %s', exc)
@@ -84,6 +87,15 @@ command_lock = threading.RLock()
 command_pending = {}
 command_last = {}
 command_fault = False
+arm_until = 0.0
+queued_write = None
+write_ready = False
+write_attempted = False
+write_inflight = False
+ARM_SECONDS = 15.0
+QUEUE_SECONDS = 5.0
+# Initial active experiment is deliberately limited to OFF (2001=0).
+
 COMMAND_DUPLICATE_WINDOW = 30.0
 COMMAND_OBSERVE_TIMEOUT = 120.0
 # Timing analysis is observational only, not a permission to transmit.
@@ -176,7 +188,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
         cached = list(last_data.items())
     if mqtt_connected:
         log.info('MQTT: подключение установлено')
-        for topic in ('GHP/control/test', 'GHP/set/240/2001', 'GHP/set/240/2004'):
+        for topic in ('GHP/control/test', 'GHP/control/arm', 'GHP/set/240/2001', 'GHP/set/240/2004'):
             result = client.subscribe(topic, qos=1)
             log.info('MQTT DRY RUN SUBSCRIBE topic=%s result=%s', topic, result)
         for (func, addr), values in cached:
@@ -187,6 +199,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, message):
+    global queued_write, write_ready, write_attempted, arm_until
     topic = message.topic
     if message.retain:
         log.warning('MQTT DRY RUN ignored retained topic=%s', topic)
@@ -195,6 +208,16 @@ def on_message(client, userdata, message):
         text = message.payload.decode('utf-8').strip()
     except UnicodeDecodeError:
         log.warning('MQTT DRY RUN invalid UTF-8 topic=%s', topic)
+        return
+    if topic == 'GHP/control/arm':
+        global arm_until
+        with command_lock:
+            arm_until = 0.0
+            if text == 'ARM_OFF_ONCE' and EXPERIMENTAL_WRITE_ENABLED and not command_fault:
+                arm_until = time.monotonic() + ARM_SECONDS
+                log.warning('EXPERIMENTAL ARM ACTIVE for %.0fs: only F0/2001=0; single attempt', ARM_SECONDS)
+            else:
+                log.warning('EXPERIMENTAL ARM DENIED (disabled, invalid token, or fault)')
         return
     if topic == 'GHP/control/test':
         if text.upper() in ('ON', 'OFF'):
@@ -238,28 +261,78 @@ def on_message(client, userdata, message):
         frame = struct.pack('>BBHH', 0xF0, 0x06, addr, value)
         frame += crc16(frame).to_bytes(2, 'little')
         command_pending[addr] = {'value': value, 'time': now}
+        # Arming is consumed by exactly one OFF command, never by temperature commands.
+        if EXPERIMENTAL_WRITE_ENABLED and now < arm_until and addr == 2001 and value == 0:
+            queued_write = {'frame': frame, 'time': now, 'addr': addr, 'value': value}
+            write_ready = False
+            write_attempted = False
+            arm_until = 0.0
+            log.warning('EXPERIMENTAL WRITE QUEUED ADDR=2001 VALUE=0; awaiting F0/2000 response; no retry')
         command_last[addr] = (value, now)
     log.info('MQTT DRY RUN COMMAND ADDR=%s VALUE=%s FRAME=%s CRC_OK=%s OBSERVED=%s SERIAL_WRITE=DISABLED',
              addr, value, frame.hex(' '), crc_ok(frame), observed if observed is not None else 'N/A')
 
 
+def experimental_write_tick(ser):
+    global queued_write, write_ready, write_attempted, write_inflight, command_fault
+    with command_lock:
+        item = queued_write
+        if item is None:
+            return
+        now = time.monotonic()
+        if now - item['time'] > QUEUE_SECONDS:
+            log.warning('EXPERIMENTAL WRITE CANCELLED queue timeout (no transmission)')
+            queued_write = None
+            write_ready = False
+            return
+        if not write_ready or write_attempted or command_fault:
+            return
+        # This is NOT collision-free arbitration. It merely follows a valid read response.
+        frame = item['frame']
+        write_attempted = True
+        queued_write = None
+        write_ready = False
+    try:
+        n = ser.write(frame)
+        if n != len(frame):
+            raise serial.SerialException('short write %s/%s' % (n, len(frame)))
+        with command_lock:
+            write_inflight = True
+        log.warning('EXPERIMENTAL SERIAL WRITE ATTEMPTED ADDR=2001 VALUE=0 BYTES=%s HEX=%s (no retry; outcome unverified)', n, frame.hex(' '))
+    except (serial.SerialException, OSError) as exc:
+        with command_lock:
+            command_fault = True
+            command_pending.clear()
+        log.error('EXPERIMENTAL WRITE FAILED: %s; commands locked until restart', exc)
+
+
 def command_guard_tick():
+    global command_fault, write_inflight
     now = time.monotonic()
     with command_lock:
         for addr, item in list(command_pending.items()):
             if now - item['time'] >= COMMAND_OBSERVE_TIMEOUT:
                 del command_pending[addr]
-                log.info('MQTT DRY RUN EXPIRED ADDR=%s VALUE=%s (no transmission; not a device failure)',
-                         addr, item['value'])
+                if write_inflight and addr == 2001:
+                    command_fault = True
+                    write_inflight = False
+                    log.error('EXPERIMENTAL VERIFY TIMEOUT ADDR=%s VALUE=%s; command lock until restart (outcome unknown)', addr, item['value'])
+                else:
+                    log.info('MQTT DRY RUN EXPIRED ADDR=%s VALUE=%s (no transmission; not a device failure)',
+                             addr, item['value'])
 
 
 def command_observe(index, value):
+    global write_inflight
     addr = 2001 if index == 1 else 2004
     with command_lock:
         item = command_pending.get(addr)
         if item is not None:
             if item['value'] == value:
                 del command_pending[addr]
+                if addr == 2001 and write_inflight:
+                    write_inflight = False
+                    log.warning('EXPERIMENTAL OBSERVED TARGET STATE after write; causality not proven')
                 log.info('MQTT DRY RUN STATE MATCH ADDR=%s VALUE=%s (external change; NOT command success)', addr, value)
             else:
                 log.info('MQTT DRY RUN STATE DIFFERENT ADDR=%s EXPECTED=%s OBSERVED=%s', addr, item['value'], value)
@@ -485,6 +558,11 @@ def handle_response(packet):
     requests[req['addr']]['responses'] += 1
     if slave == 0xF0:
         process_register(3, req['addr'], values)
+        if req['addr'] == 2000:
+            global write_ready
+            with command_lock:
+                if queued_write is not None and time.monotonic() - queued_write['time'] <= QUEUE_SECONDS:
+                    write_ready = True
 
 
 def handle_exception(packet):
@@ -801,6 +879,7 @@ def open_serial():
 def main():
     global command_fault, last_frame_end
     log.info('GHP-MM08 MQTT Bridge v%s', VERSION)
+    log.warning('EXPERIMENTAL WRITE ENABLED=%s; one-shot OFF only; shared RS485 bus has collision risk', EXPERIMENTAL_WRITE_ENABLED)
     setup_mqtt()
     ser = open_serial()
     try:
@@ -816,6 +895,7 @@ def main():
                     stats['rx_bytes'] += len(data)
                     rx.extend(data)
                     decode_buffer(rx)
+                    experimental_write_tick(ser)
                     if len(rx) > MAX_BUFFER:
                         stats['overflows'] += 1
                         rx.clear()
@@ -823,6 +903,7 @@ def main():
                         log.warning('Serial buffer overflow: reset')
                 expire_requests()
                 command_guard_tick()
+                experimental_write_tick(ser)
                 bus_timing_report()
                 print_statistics()
                 time.sleep(READ_DELAY)
