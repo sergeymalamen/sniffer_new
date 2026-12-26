@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.9. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.10 CONTROL TRACE. No serial writes."""
 import json
 import logging
 import struct
@@ -10,12 +10,13 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.9'
+VERSION = '2.6.10'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
 READ_DELAY, REQUEST_TIMEOUT, MAX_BUFFER, MAX_PENDING = .01, 10., 8192, 32
 REPORT_INTERVAL, WINDOW = 60., 2.
+CONTROL_TRACE = True
 MIN_MATCHES, MIN_MATCH_RATE, MAX_PAIRS, MAX_EVENTS, SEQUENCE_LENGTH = 20, 50., 500, 100, 30
 DEVICES = (0xF0, 0xFB, 0xE0)
 WATCH_PAIRS = ((0, 8, 8000, 5), (0, 7, 8000, 6), (0, 11, 8016, 15),
@@ -75,55 +76,34 @@ frame_last = {}
 frame_periods = defaultdict(lambda: deque(maxlen=PERIOD_SAMPLES))
 focus_f0, focus_e0 = deque(maxlen=FOCUS_HISTORY), deque(maxlen=FOCUS_HISTORY)
 focus_f0_total = focus_e0_total = 0
-# Passive control trace: observations, never outgoing commands.
-CONTROL_BLOCKS = ((10, 1000), (3, 2000))
 control_last_change = {}
 control_events = deque(maxlen=40)
-control_pair_last = {}
-control_reads = defaultdict(int)
-control_writes = defaultdict(int)
-control_acks = defaultdict(int)
+trace_counts = defaultdict(int)
 
 
-def record_control_change(func, addr, index, before, after, now):
-    reg = (func, addr, index)
-    previous = control_last_change.get(reg)
-    interval = now - previous if previous is not None else None
-    control_last_change[reg] = now
-    control_events.append((now, func, addr, index, before, after, interval))
+def control_change(func, addr, index, before, after):
+    now = time.monotonic()
+    key = (func, addr, index)
+    prev = control_last_change.get(key)
+    control_last_change[key] = now
+    delta = now-prev if prev is not None else None
+    control_events.append((now, func, addr, index, before, after, delta))
     log.info('CONTROL CHANGED F0=%s/%s[%s] %s -> %s SINCE_PREVIOUS=%s',
              func, addr, index, before, after,
-             f'{interval:.3f}s' if interval is not None else 'N/A')
-    if (func, addr) == (10, 1000) and index in (1, 3):
-        control_pair_last[index] = (now, before, after)
-        other = control_pair_last.get(3 if index == 1 else 1)
-        if other and other[1:] == (before, after):
-            delay = control_pair_last[3][0] - control_pair_last[1][0]
-            if abs(delay) <= 60:
-                log.info('CONTROL TIMING F0=10/1000[1,3] TRANSITION=%s->%s '
-                         'REG3_MINUS_REG1=%+.3fs (not command latency)', before, after, delay)
+             f'{delta:.3f}s' if delta is not None else 'N/A')
 
 
-def print_control_register_watch():
+def control_report():
     log.info('CONTROL REGISTER WATCH (passive)')
-    with mqtt_lock:
-        snapshot = dict(last_data)
-    for func, addr in CONTROL_BLOCKS:
-        values = snapshot.get((func, addr))
-        if values is None:
-            log.info('CONTROL F0 FUNC=%s ADDR=%s DATA=N/A', func, addr)
-            continue
-        log.info('CONTROL F0 FUNC=%s ADDR=%s COUNT=%s', func, addr, len(values))
-        for index, value in enumerate(values):
-            log.info('CONTROL F0=%s/%s[%s] VALUE=%s CHANGES=%s',
-                     func, addr, index, value, f0_changes[(func, addr, index)])
-    log.info('CONTROL TIMING RECENT (last 10 changes)')
-    for when, func, addr, index, before, after, interval in list(control_events)[-10:]:
-        log.info('CONTROL EVENT AGE=%.1fs F0=%s/%s[%s] %s->%s SINCE_PREVIOUS=%s',
-                 max(0., time.monotonic()-when), func, addr, index, before, after,
-                 f'{interval:.3f}s' if interval is not None else 'N/A')
-    log.info('CONTROL FRAME COUNTS READ03=%s WRITE16=%s ACK16=%s',
-             dict(control_reads), dict(control_writes), dict(control_acks))
+    for func, addr in ((10, 1000), (3, 2000)):
+        values = last_data.get((func, addr))
+        log.info('CONTROL F0 FUNC=%s ADDR=%s VALUES=%s',
+                 func, addr, values if values is not None else 'N/A')
+    log.info('CONTROL TRACE COUNTS %s', dict(trace_counts))
+    for when, func, addr, index, before, after, delta in list(control_events)[-8:]:
+        log.info('CONTROL RECENT AGE=%.1fs F0=%s/%s[%s] %s->%s INTERVAL=%s',
+                 time.monotonic()-when, func, addr, index, before, after,
+                 f'{delta:.3f}s' if delta is not None else 'N/A')
 
 
 
@@ -256,15 +236,17 @@ def process_register(func, addr, values):
         old = last_data.get(key)
         last_data[key] = values
     if old is None:
-        log.info('NEW FUNC=%s ADDR=%s DATA=%s', func, addr, values)
+        if not CONTROL_TRACE or key in ((10, 1000), (3, 2000)):
+            log.info('NEW FUNC=%s ADDR=%s DATA=%s', func, addr, values)
     elif old != values:
         for i in range(max(len(old), len(values))):
             before = old[i] if i < len(old) else None
             after = values[i] if i < len(values) else None
             if before != after:
-                log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s', func, addr, i, before, after)
-                if key in CONTROL_BLOCKS:
-                    record_control_change(func, addr, i, before, after, time.monotonic())
+                if key in ((10, 1000), (3, 2000)):
+                    control_change(func, addr, i, before, after)
+                elif not CONTROL_TRACE:
+                    log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s', func, addr, i, before, after)
                 if key in F0_WATCH:
                     now = time.monotonic()
                     f0_changes[(func, addr, i)] += 1
@@ -334,7 +316,8 @@ def analyze_block(slave, addr, values):
     entry = blocks[slave].get(key)
     if entry is None:
         blocks[slave][key] = dict(data=values, frames=1, changes=0)
-        log.info('NEW %02X BLOCK ADDR=%s COUNT=%s', slave, addr, len(values))
+        if not CONTROL_TRACE:
+            log.info('NEW %02X BLOCK ADDR=%s COUNT=%s', slave, addr, len(values))
     else:
         entry['frames'] += 1
         old = entry['data']
@@ -343,7 +326,8 @@ def analyze_block(slave, addr, values):
             entry['data'] = values
             for i, (before, after) in enumerate(zip(old, values)):
                 if before != after:
-                    record_change(slave, addr, i, before, after)
+                    if not CONTROL_TRACE:
+                        record_change(slave, addr, i, before, after)
     # Publish current FB values on every frame, not only when a value changes.
     if slave == 0xFB:
         for (watch_addr, index), spec in DIAG_REGISTERS.items():
@@ -378,7 +362,8 @@ def handle_response(packet):
     if index is None:
         stats['unmatched'] += 1
         if stats['unmatched'] <= 5 or stats['unmatched'] % 50 == 0:
-            log.warning('UNMATCHED RESPONSE COUNT=%s RAW=%s', count, packet.hex(' '))
+            if not CONTROL_TRACE:
+                log.warning('UNMATCHED RESPONSE COUNT=%s RAW=%s', count, packet.hex(' '))
         return
     req = pending[index]
     del pending[index]
@@ -423,6 +408,10 @@ def identify_frame(buf):
         if len(buf) < size:
             return 'wait', 0, None
         return ('valid', size, f'response{func:02X}') if crc_ok(buf[:size]) else ('invalid', 1, None)
+    if func == 0x06:
+        if len(buf) < 8:
+            return 'wait', 0, None
+        return ('valid', 8, 'write06') if crc_ok(buf[:8]) else ('invalid', 1, None)
     if func == 0x10:
         if len(buf) < 7:
             return 'wait', 0, None
@@ -469,29 +458,35 @@ def decode_buffer(buf):
         if frame_key in frame_last:
             frame_periods[frame_key].append(now - frame_last[frame_key])
         frame_last[frame_key] = now
+        if kind == 'write06':
+            addr, value = struct.unpack('>HH', packet[2:6])
+            trace_counts['write06'] += 1
+            log.info('CONTROL TRACE FUNC06 DEVICE=%02X ADDR=%s VALUE=%s (direction unknown)',
+                     slave, addr, value)
         if kind == 'write16':
             addr = struct.unpack('>H', packet[2:4])[0]
             count = packet[6] // 2
             values = struct.unpack(f'>{count}h', packet[7:-2])
-            if slave == 0xF0 and addr in (1000, 2000):
-                control_writes[addr] += 1
-                log.info('CONTROL OBSERVED WRITE16 F0 ADDR=%s COUNT=%s VALUES=%s',
-                         addr, count, values)
+            trace_counts['write16'] += 1
+            if slave == 0xF0 and addr == 1000:
+                log.info('CONTROL TRACE WRITE16 F0 ADDR=1000 VALUES=%s', values)
+            else:
+                log.info('CONTROL TRACE WRITE16 DEVICE=%02X ADDR=%s COUNT=%s',
+                         slave, addr, count)
             if slave == 0xF0:
                 process_register(10, addr, values)
             else:
                 analyze_block(slave, addr, values)
-        elif kind == 'ack16' and slave == 0xF0:
+        elif kind == 'ack16':
             ack_addr, ack_count = struct.unpack('>HH', packet[2:6])
-            if ack_addr in (1000, 2000):
-                control_acks[ack_addr] += 1
-                log.info('CONTROL OBSERVED ACK16 F0 ADDR=%s COUNT=%s', ack_addr, ack_count)
+            trace_counts['ack16'] += 1
+            if slave == 0xF0 and ack_addr in (1000, 2000):
+                log.info('CONTROL TRACE ACK16 F0 ADDR=%s COUNT=%s', ack_addr, ack_count)
         elif kind == 'request03' and slave == 0xF0:
             addr, count = struct.unpack('>HH', packet[2:6])
             add_request(slave, addr, count)
             if addr == 2000:
-                control_reads[addr] += 1
-                log.info('CONTROL OBSERVED READ03 F0 ADDR=%s COUNT=%s', addr, count)
+                trace_counts['read2000'] += 1
         elif kind == 'response03' and slave == 0xF0:
             handle_response(packet)
         elif kind == 'exception03' and slave == 0xF0:
@@ -585,6 +580,9 @@ def print_statistics():
         return
     last_report = now
     expire_requests()
+    if CONTROL_TRACE:
+        control_report()
+        return
     log.info('=' * 60)
     log.info('GHP-MM08 REGISTER MAP v%s UPTIME=%ds', VERSION, int(now-started))
     log.info('SERIAL RX=%s VALID=%s INVALID=%s DISCARDED=%s OVERFLOWS=%s ERRORS=%s',
@@ -652,7 +650,6 @@ def print_statistics():
                  entry['min_delay'], entry['delay_sum']/n, entry['max_delay'])
     focus_analysis()
     print_known_sensor_values()
-    print_control_register_watch()
     with mqtt_lock:
         connected = mqtt_connected
     log.info('MQTT CONNECTED=%s PUBLISH_ERRORS=%s', connected, stats['mqtt_errors'])
