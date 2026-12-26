@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.22'
+VERSION = '2.6.23'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -91,7 +91,7 @@ control_2000_last_response = None
 control_2000_last_request = None
 control_last_command = {}
 CONTROL_ARM_TTL = 15.0
-CONTROL_QUEUE_TTL = 5.0
+CONTROL_QUEUE_TTL = 15.0
 CONTROL_VERIFY_TIMEOUT = 120.0
 CONTROL_DUP_WINDOW = 30.0
 
