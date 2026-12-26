@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.16 CONTROL TRACE. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.17 CONTROL TRACE. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.16'
+VERSION = '2.6.17'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -81,6 +81,14 @@ control_events = deque(maxlen=40)
 trace_counts = defaultdict(int)
 fb2000_writes = deque(maxlen=30)
 command_tests = deque(maxlen=20)
+# Dry-run-only guard state. No serial writes are implemented in this version.
+command_lock = threading.RLock()
+command_pending = {}
+command_last = {}
+command_fault = False
+COMMAND_DUPLICATE_WINDOW = 30.0
+COMMAND_OBSERVE_TIMEOUT = 120.0
+
 
 
 def control_change(func, addr, index, before, after):
@@ -176,6 +184,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, message):
+    global command_fault
     topic = message.topic
     if message.retain:
         log.warning('MQTT DRY RUN ignored retained topic=%s', topic)
@@ -206,14 +215,60 @@ def on_message(client, userdata, message):
         log.warning('MQTT DRY RUN REJECT topic=%s payload=%r allowed=%s..%s',
                     topic, text[:80], minimum, maximum)
         return
-    frame = struct.pack('>BBHH', 0xF0, 0x06, addr, value)
-    frame += crc16(frame).to_bytes(2, 'little')
-    with mqtt_lock:
-        current = last_data.get((3, 2000))
-        observed = current[index] if current is not None and len(current) > index else None
-    command_tests.append((time.monotonic(), addr, index, value))
+    now = time.monotonic()
+    with command_lock:
+        if command_fault:
+            log.warning('MQTT DRY RUN BLOCKED fault latch active addr=%s', addr)
+            return
+        previous = command_last.get(addr)
+        if previous and previous[0] == value and now - previous[1] < COMMAND_DUPLICATE_WINDOW:
+            log.info('MQTT DRY RUN DUPLICATE IGNORED ADDR=%s VALUE=%s', addr, value)
+            return
+        pending = command_pending.get(addr)
+        if pending and now - pending['time'] < COMMAND_OBSERVE_TIMEOUT:
+            log.warning('MQTT DRY RUN BUSY ADDR=%s pending=%s requested=%s',
+                        addr, pending['value'], value)
+            return
+        with mqtt_lock:
+            current = last_data.get((3, 2000))
+            observed = current[index] if current is not None and len(current) > index else None
+        if observed == value:
+            log.info('MQTT DRY RUN ALREADY SET ADDR=%s VALUE=%s (no action)', addr, value)
+            return
+        frame = struct.pack('>BBHH', 0xF0, 0x06, addr, value)
+        frame += crc16(frame).to_bytes(2, 'little')
+        command_pending[addr] = {'value': value, 'index': index, 'time': now}
+        command_last[addr] = (value, now)
+        command_tests.append((now, addr, index, value))
     log.info('MQTT DRY RUN COMMAND ADDR=%s VALUE=%s FRAME=%s CRC_OK=%s OBSERVED=%s SERIAL_WRITE=DISABLED',
              addr, value, frame.hex(' '), crc_ok(frame), observed if observed is not None else 'N/A')
+
+
+def command_guard_tick():
+    now = time.monotonic()
+    with command_lock:
+        expired = [(addr, item) for addr, item in command_pending.items()
+                   if now - item['time'] >= COMMAND_OBSERVE_TIMEOUT]
+        for addr, item in expired:
+            del command_pending[addr]
+            log.info('MQTT DRY RUN EXPIRED ADDR=%s VALUE=%s (no transmission; not a device failure)',
+                     addr, item['value'])
+
+
+def command_observe(index, value):
+    now = time.monotonic()
+    addr = 2001 if index == 1 else 2004
+    with command_lock:
+        item = command_pending.get(addr)
+        if item is None:
+            return
+        if item['value'] == value:
+            del command_pending[addr]
+            log.info('MQTT DRY RUN STATE MATCH ADDR=%s VALUE=%s AGE=%.1fs (external change; NOT command success)',
+                     addr, value, now - item['time'])
+        else:
+            log.info('MQTT DRY RUN STATE DIFFERENT ADDR=%s EXPECTED=%s OBSERVED=%s (NO SERIAL WRITE)',
+                     addr, item['value'], value)
 
 
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
@@ -293,12 +348,7 @@ def process_register(func, addr, values):
                 if key in ((10, 1000), (3, 2000)):
                       control_change(func, addr, i, before, after)
                       if key == (3, 2000) and i in (1, 4):
-                          candidates = [(t, a, v) for t, a, idx, v in list(command_tests)
-                                        if idx == i and time.monotonic() - t <= 120.0]
-                          if candidates:
-                              t, a, v = candidates[-1]
-                              log.info('MQTT DRY RUN OBSERVATION ADDR=%s REQUESTED=%s OBSERVED=%s AGE=%.1fs (NOT ATTRIBUTED; NO SERIAL WRITE)',
-                                       a, v, after, time.monotonic() - t)
+                          command_observe(i, after)
                 elif not CONTROL_TRACE:
                     log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s', func, addr, i, before, after)
                 if key in F0_WATCH:
@@ -738,6 +788,7 @@ def open_serial():
 
 
 def main():
+    global command_fault
     log.info('GHP-MM08 MQTT Bridge v%s', VERSION)
     setup_mqtt()
     ser = open_serial()
@@ -756,11 +807,15 @@ def main():
                         pending.clear()
                         log.warning('Serial buffer overflow: reset')
                 expire_requests()
+                command_guard_tick()
                 print_statistics()
                 time.sleep(READ_DELAY)
             except (serial.SerialException, OSError) as exc:
                 stats['serial_errors'] += 1
-                log.error('Serial error: %s', exc)
+                with command_lock:
+                    command_fault = True
+                    command_pending.clear()
+                log.error('Serial error: %s; MQTT DRY RUN guard latched until restart', exc)
                 try:
                     ser.close()
                 except Exception:
