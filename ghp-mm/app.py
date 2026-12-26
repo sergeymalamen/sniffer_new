@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.12 CONTROL TRACE. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.14 CONTROL TRACE. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.13'
+VERSION = '2.6.14'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -79,6 +79,7 @@ focus_f0_total = focus_e0_total = 0
 control_last_change = {}
 control_events = deque(maxlen=40)
 trace_counts = defaultdict(int)
+fb2000_writes = deque(maxlen=30)
 
 
 def control_change(func, addr, index, before, after):
@@ -492,6 +493,7 @@ def decode_buffer(buf):
                 log.info('CONTROL TRACE WRITE16 F0 ADDR=1000 VALUES=%s', values)
             elif slave == 0xFB and addr == 2000:
                 log.info('CONTROL TRACE WRITE16 DEVICE=FB ADDR=2000 COUNT=%s VALUES=%s', count, values)
+                fb2000_writes.append((now, count, values))
             else:
                 log.info('CONTROL TRACE WRITE16 DEVICE=%02X ADDR=%s COUNT=%s',
                          slave, addr, count)
@@ -504,6 +506,12 @@ def decode_buffer(buf):
             trace_counts['ack16'] += 1
             if slave == 0xF0 and ack_addr in (1000, 2000):
                 log.info('CONTROL TRACE ACK16 F0 ADDR=%s COUNT=%s', ack_addr, ack_count)
+            elif slave == 0xFB and ack_addr == 2000:
+                recent = [(t, n, v) for t, n, v in fb2000_writes
+                          if 0 <= now - t <= 5.0 and n == ack_count]
+                age = f'{now - recent[-1][0]:.3f}s' if recent else 'N/A'
+                log.info('CONTROL TRACE ACK16 FB ADDR=2000 COUNT=%s NEAREST_WRITE_AGE=%s (association unverified)',
+                         ack_count, age)
         elif kind == 'request03' and slave == 0xF0:
             addr, count = struct.unpack('>HH', packet[2:6])
             add_request(slave, addr, count)
