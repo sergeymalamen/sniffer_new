@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.17 CONTROL TRACE. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.18 CONTROL TRACE. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.17'
+VERSION = '2.6.18'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -80,14 +80,17 @@ control_last_change = {}
 control_events = deque(maxlen=40)
 trace_counts = defaultdict(int)
 fb2000_writes = deque(maxlen=30)
-command_tests = deque(maxlen=20)
-# Dry-run-only guard state. No serial writes are implemented in this version.
 command_lock = threading.RLock()
 command_pending = {}
 command_last = {}
 command_fault = False
 COMMAND_DUPLICATE_WINDOW = 30.0
 COMMAND_OBSERVE_TIMEOUT = 120.0
+# Timing analysis is observational only, not a permission to transmit.
+last_frame_end = None
+bus_gaps = deque(maxlen=2000)
+BUS_REPORT_INTERVAL = 60.0
+last_bus_report = time.monotonic()
 
 
 
@@ -184,7 +187,6 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, message):
-    global command_fault
     topic = message.topic
     if message.retain:
         log.warning('MQTT DRY RUN ignored retained topic=%s', topic)
@@ -205,15 +207,13 @@ def on_message(client, userdata, message):
     if topic not in targets:
         return
     addr, index, minimum, maximum = targets[topic]
-    try:
-        if not text or any(c not in '0123456789' for c in text):
-            raise ValueError('not a nonnegative integer')
-        value = int(text)
-        if not minimum <= value <= maximum:
-            raise ValueError('out of range')
-    except ValueError:
-        log.warning('MQTT DRY RUN REJECT topic=%s payload=%r allowed=%s..%s',
-                    topic, text[:80], minimum, maximum)
+    if not text or len(text) > 5 or not text.isascii() or not text.isdecimal():
+        log.warning('MQTT DRY RUN REJECT topic=%s payload=%r', topic, text[:80])
+        return
+    value = int(text)
+    if not minimum <= value <= maximum:
+        log.warning('MQTT DRY RUN REJECT topic=%s value=%s allowed=%s..%s',
+                    topic, value, minimum, maximum)
         return
     now = time.monotonic()
     with command_lock:
@@ -224,10 +224,10 @@ def on_message(client, userdata, message):
         if previous and previous[0] == value and now - previous[1] < COMMAND_DUPLICATE_WINDOW:
             log.info('MQTT DRY RUN DUPLICATE IGNORED ADDR=%s VALUE=%s', addr, value)
             return
-        pending = command_pending.get(addr)
-        if pending and now - pending['time'] < COMMAND_OBSERVE_TIMEOUT:
+        pending_item = command_pending.get(addr)
+        if pending_item and now - pending_item['time'] < COMMAND_OBSERVE_TIMEOUT:
             log.warning('MQTT DRY RUN BUSY ADDR=%s pending=%s requested=%s',
-                        addr, pending['value'], value)
+                        addr, pending_item['value'], value)
             return
         with mqtt_lock:
             current = last_data.get((3, 2000))
@@ -237,9 +237,8 @@ def on_message(client, userdata, message):
             return
         frame = struct.pack('>BBHH', 0xF0, 0x06, addr, value)
         frame += crc16(frame).to_bytes(2, 'little')
-        command_pending[addr] = {'value': value, 'index': index, 'time': now}
+        command_pending[addr] = {'value': value, 'time': now}
         command_last[addr] = (value, now)
-        command_tests.append((now, addr, index, value))
     log.info('MQTT DRY RUN COMMAND ADDR=%s VALUE=%s FRAME=%s CRC_OK=%s OBSERVED=%s SERIAL_WRITE=DISABLED',
              addr, value, frame.hex(' '), crc_ok(frame), observed if observed is not None else 'N/A')
 
@@ -247,28 +246,40 @@ def on_message(client, userdata, message):
 def command_guard_tick():
     now = time.monotonic()
     with command_lock:
-        expired = [(addr, item) for addr, item in command_pending.items()
-                   if now - item['time'] >= COMMAND_OBSERVE_TIMEOUT]
-        for addr, item in expired:
-            del command_pending[addr]
-            log.info('MQTT DRY RUN EXPIRED ADDR=%s VALUE=%s (no transmission; not a device failure)',
-                     addr, item['value'])
+        for addr, item in list(command_pending.items()):
+            if now - item['time'] >= COMMAND_OBSERVE_TIMEOUT:
+                del command_pending[addr]
+                log.info('MQTT DRY RUN EXPIRED ADDR=%s VALUE=%s (no transmission; not a device failure)',
+                         addr, item['value'])
 
 
 def command_observe(index, value):
-    now = time.monotonic()
     addr = 2001 if index == 1 else 2004
     with command_lock:
         item = command_pending.get(addr)
-        if item is None:
-            return
-        if item['value'] == value:
-            del command_pending[addr]
-            log.info('MQTT DRY RUN STATE MATCH ADDR=%s VALUE=%s AGE=%.1fs (external change; NOT command success)',
-                     addr, value, now - item['time'])
-        else:
-            log.info('MQTT DRY RUN STATE DIFFERENT ADDR=%s EXPECTED=%s OBSERVED=%s (NO SERIAL WRITE)',
-                     addr, item['value'], value)
+        if item is not None:
+            if item['value'] == value:
+                del command_pending[addr]
+                log.info('MQTT DRY RUN STATE MATCH ADDR=%s VALUE=%s (external change; NOT command success)', addr, value)
+            else:
+                log.info('MQTT DRY RUN STATE DIFFERENT ADDR=%s EXPECTED=%s OBSERVED=%s', addr, item['value'], value)
+
+
+def bus_timing_report():
+    global last_bus_report
+    now = time.monotonic()
+    if now - last_bus_report < BUS_REPORT_INTERVAL:
+        return
+    last_bus_report = now
+    samples = sorted(bus_gaps)
+    if not samples:
+        log.info('BUS TIMING NO SAMPLES')
+        return
+    def percentile(p):
+        return samples[min(len(samples)-1, int((len(samples)-1)*p))]
+    log.info('BUS TIMING OBSERVED_GAPS N=%s MIN=%.4fs P50=%.4fs P95=%.4fs MAX=%.4fs (USB READ TIMESTAMPS; NOT BUS IDLE GUARANTEE)',
+             len(samples), samples[0], percentile(.5), percentile(.95), samples[-1])
+    log.info('BUS TIMING PASSIVE ONLY: NO TRANSMISSION; USB BUFFERING PREVENTS RELIABLE ARBITRATION')
 
 
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
@@ -346,9 +357,9 @@ def process_register(func, addr, values):
             after = values[i] if i < len(values) else None
             if before != after:
                 if key in ((10, 1000), (3, 2000)):
-                      control_change(func, addr, i, before, after)
-                      if key == (3, 2000) and i in (1, 4):
-                          command_observe(i, after)
+                    control_change(func, addr, i, before, after)
+                    if key == (3, 2000) and i in (1, 4):
+                        command_observe(i, after)
                 elif not CONTROL_TRACE:
                     log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s', func, addr, i, before, after)
                 if key in F0_WATCH:
@@ -788,7 +799,7 @@ def open_serial():
 
 
 def main():
-    global command_fault
+    global command_fault, last_frame_end
     log.info('GHP-MM08 MQTT Bridge v%s', VERSION)
     setup_mqtt()
     ser = open_serial()
@@ -797,7 +808,11 @@ def main():
             try:
                 waiting = ser.in_waiting
                 if waiting:
+                    received_at = time.monotonic()
+                    if last_frame_end is not None:
+                        bus_gaps.append(max(0., received_at - last_frame_end))
                     data = ser.read(min(waiting, 4096))
+                    last_frame_end = time.monotonic()
                     stats['rx_bytes'] += len(data)
                     rx.extend(data)
                     decode_buffer(rx)
@@ -808,6 +823,7 @@ def main():
                         log.warning('Serial buffer overflow: reset')
                 expire_requests()
                 command_guard_tick()
+                bus_timing_report()
                 print_statistics()
                 time.sleep(READ_DELAY)
             except (serial.SerialException, OSError) as exc:
