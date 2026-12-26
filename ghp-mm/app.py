@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v2.6.15 CONTROL TRACE. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v2.6.16 CONTROL TRACE. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '2.6.15'
+VERSION = '2.6.16'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -80,6 +80,7 @@ control_last_change = {}
 control_events = deque(maxlen=40)
 trace_counts = defaultdict(int)
 fb2000_writes = deque(maxlen=30)
+command_tests = deque(maxlen=20)
 
 
 def control_change(func, addr, index, before, after):
@@ -164,8 +165,9 @@ def on_connect(client, userdata, flags, reason_code, properties):
         cached = list(last_data.items())
     if mqtt_connected:
         log.info('MQTT: подключение установлено')
-        result = client.subscribe('GHP/control/test', qos=1)
-        log.info('MQTT TEST subscribe GHP/control/test result=%s', result)
+        for topic in ('GHP/control/test', 'GHP/set/240/2001', 'GHP/set/240/2004'):
+            result = client.subscribe(topic, qos=1)
+            log.info('MQTT DRY RUN SUBSCRIBE topic=%s result=%s', topic, result)
         for (func, addr), values in cached:
             publish(func, addr, values)
         republish_diagnostics()
@@ -174,20 +176,44 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 
 def on_message(client, userdata, message):
-    if message.topic != 'GHP/control/test':
-        return
+    topic = message.topic
     if message.retain:
-        log.warning('MQTT TEST ignored retained message')
+        log.warning('MQTT DRY RUN ignored retained topic=%s', topic)
         return
     try:
-        command = message.payload.decode('utf-8').strip().upper()
+        text = message.payload.decode('utf-8').strip()
     except UnicodeDecodeError:
-        log.warning('MQTT TEST invalid UTF-8 payload')
+        log.warning('MQTT DRY RUN invalid UTF-8 topic=%s', topic)
         return
-    if command in ('OFF', 'ON'):
-        log.info('MQTT TEST RECEIVED COMMAND=%s (dry run; NO SERIAL WRITE)', command)
-    else:
-        log.warning('MQTT TEST ignored command=%r; expected OFF or ON', command[:80])
+    if topic == 'GHP/control/test':
+        if text.upper() in ('ON', 'OFF'):
+            log.info('MQTT TEST RECEIVED COMMAND=%s (dry run; NO SERIAL WRITE)', text.upper())
+        else:
+            log.warning('MQTT TEST invalid command=%r', text[:80])
+        return
+    targets = {'GHP/set/240/2001': (2001, 1, 0, 1),
+               'GHP/set/240/2004': (2004, 4, 8, 55)}
+    if topic not in targets:
+        return
+    addr, index, minimum, maximum = targets[topic]
+    try:
+        if not text or any(c not in '0123456789' for c in text):
+            raise ValueError('not a nonnegative integer')
+        value = int(text)
+        if not minimum <= value <= maximum:
+            raise ValueError('out of range')
+    except ValueError:
+        log.warning('MQTT DRY RUN REJECT topic=%s payload=%r allowed=%s..%s',
+                    topic, text[:80], minimum, maximum)
+        return
+    frame = struct.pack('>BBHH', 0xF0, 0x06, addr, value)
+    frame += crc16(frame).to_bytes(2, 'little')
+    with mqtt_lock:
+        current = last_data.get((3, 2000))
+        observed = current[index] if current is not None and len(current) > index else None
+    command_tests.append((time.monotonic(), addr, index, value))
+    log.info('MQTT DRY RUN COMMAND ADDR=%s VALUE=%s FRAME=%s CRC_OK=%s OBSERVED=%s SERIAL_WRITE=DISABLED',
+             addr, value, frame.hex(' '), crc_ok(frame), observed if observed is not None else 'N/A')
 
 
 def on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
@@ -265,7 +291,14 @@ def process_register(func, addr, values):
             after = values[i] if i < len(values) else None
             if before != after:
                 if key in ((10, 1000), (3, 2000)):
-                    control_change(func, addr, i, before, after)
+                      control_change(func, addr, i, before, after)
+                      if key == (3, 2000) and i in (1, 4):
+                          candidates = [(t, a, v) for t, a, idx, v in list(command_tests)
+                                        if idx == i and time.monotonic() - t <= 120.0]
+                          if candidates:
+                              t, a, v = candidates[-1]
+                              log.info('MQTT DRY RUN OBSERVATION ADDR=%s REQUESTED=%s OBSERVED=%s AGE=%.1fs (NOT ATTRIBUTED; NO SERIAL WRITE)',
+                                       a, v, after, time.monotonic() - t)
                 elif not CONTROL_TRACE:
                     log.info('CHANGED FUNC=%s ADDR=%s REG[%s] %s -> %s', func, addr, i, before, after)
                 if key in F0_WATCH:
@@ -507,19 +540,16 @@ def decode_buffer(buf):
             trace_counts['ack16'] += 1
             if slave == 0xF0 and ack_addr in (1000, 2000):
                 log.info('CONTROL TRACE ACK16 F0 ADDR=%s COUNT=%s', ack_addr, ack_count)
-            elif slave == 0xFB and ack_addr != 2000:
-                log.info('FB RAW ACK16 OTHER ADDR=%s COUNT=%s HEX=%s',
-                         ack_addr, ack_count, packet.hex(' '))
             elif slave == 0xFB and ack_addr == 2000:
-                recent = [(t, n, v) for t, n, v in fb2000_writes
+                recent = [(t, n) for t, n, v in fb2000_writes
                           if 0 <= now - t <= 5.0 and n == ack_count]
                 age = f'{now - recent[-1][0]:.3f}s' if recent else 'N/A'
-                log.info('CONTROL TRACE ACK16 FB ADDR=2000 COUNT=%s NEAREST_WRITE_AGE=%s (association unverified)',
-                         ack_count, age)
+                log.info('CONTROL TRACE ACK16 FB ADDR=2000 COUNT=%s NEAREST_WRITE_AGE=%s (association unverified)', ack_count, age)
                 log.info('FB2000 RAW ACK16 CRC_OK=%s HEX=%s', crc_ok(packet), packet.hex(' '))
+            elif slave == 0xFB:
+                log.info('FB RAW ACK16 OTHER ADDR=%s COUNT=%s HEX=%s', ack_addr, ack_count, packet.hex(' '))
         elif kind == 'exception16' and slave == 0xFB:
-            log.warning('FB RAW EXCEPTION16 CODE=%s CRC_OK=%s HEX=%s',
-                        packet[2], crc_ok(packet), packet.hex(' '))
+            log.warning('FB RAW EXCEPTION16 CODE=%s CRC_OK=%s HEX=%s', packet[2], crc_ok(packet), packet.hex(' '))
         elif kind == 'request03' and slave == 0xF0:
             addr, count = struct.unpack('>HH', packet[2:6])
             add_request(slave, addr, count)
