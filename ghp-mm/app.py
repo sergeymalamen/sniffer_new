@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 v4.0.0 Stable: RS485 listener and confirmed MQTT control.
+"""GHP-MM08 v4.0.1 Stable: RS485 listener and confirmed MQTT control.
 
 Only one adapter process may access the shared serial bus. A single serial
 write is attempted per accepted command; no automatic retries are made.
@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '4.0.0'
+VERSION = '4.0.1'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -329,8 +329,7 @@ def handle_response(packet):
     if index is None:
         stats['unmatched'] += 1
         if stats['unmatched'] <= 5 or stats['unmatched'] % 50 == 0:
-            if not CONTROL_TRACE:
-                log.warning('UNMATCHED RESPONSE COUNT=%s RAW=%s', count, packet.hex(' '))
+            log.warning('UNMATCHED RESPONSE COUNT=%s', count)
         return
     req = pending[index]
     del pending[index]
