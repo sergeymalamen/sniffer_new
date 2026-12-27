@@ -1,5 +1,5 @@
 name: GHP MM-08 v3 Development
-version: "3.0.0"
+version: "3.0.1"
 slug: ghp-mm-v3
 description: GHP MM-08 Modbus to MQTT with integrated ON/OFF control
 
