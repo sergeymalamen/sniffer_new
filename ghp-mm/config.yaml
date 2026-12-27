@@ -1,5 +1,5 @@
 name: GHP MM-08 Stable
-version: "4.0.0"
+version: "4.0.1"
 slug: ghp-mm-stable
 description: GHP MM-08 Modbus to MQTT stable control
 
