@@ -1,7 +1,7 @@
-name: GHP MM-08 Development
+name: GHP MM-08 v3 Development
 version: "3.0.0"
-slug: ghp-mm-dev
-description: GHP MM-08 Modbus to MQTT development
+slug: ghp-mm-v3
+description: GHP MM-08 Modbus to MQTT with integrated ON/OFF control
 
 startup: services
 boot: auto
@@ -20,10 +20,12 @@ options:
   mqtt_user: ""
   mqtt_password: ""
   experimental_write_enabled: false
+  auto_control_enabled: false
 
 schema:
   mqtt_host: str
-  mqtt_port: int
-  mqtt_user: str
-  mqtt_password: password
+  mqtt_port: port
+  mqtt_user: str?
+  mqtt_password: password?
   experimental_write_enabled: bool
+  auto_control_enabled: bool
