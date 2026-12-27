@@ -1,7 +1,7 @@
-name: GHP MM-08 v3 Development
-version: "3.0.3"
-slug: ghp-mm-v3
-description: GHP MM-08 Modbus to MQTT with integrated ON/OFF control
+name: GHP MM-08 Stable
+version: "4.0.0"
+slug: ghp-mm-stable
+description: GHP MM-08 Modbus to MQTT stable control
 
 startup: services
 boot: auto
