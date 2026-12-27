@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 passive Modbus/MQTT monitor v3.0.0 INTEGRATED CONTROL. No serial writes."""
+"""GHP-MM08 passive Modbus/MQTT monitor v3.0.2 INTEGRATED CONTROL. No serial writes."""
 import json
 import logging
 import struct
@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '3.0.1'
+VERSION = '3.0.2'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -90,11 +90,12 @@ control_job = None
 control_fault = False
 control_attempts = 0
 control_2000_last_response = None
-control_2000_last_request = None
 control_last_state_time = None
+control_first_state_received = False
 POWER_COMMAND_TOPIC = 'GHP/control/power/set'
 POWER_STATE_TOPIC = 'GHP/control/power/state'
 POWER_STATUS_TOPIC = 'GHP/control/power/status'
+POWER_AVAIL_TOPIC = 'GHP/control/power/availability'
 CONTROL_STATE_MAX_AGE = 30.0
 control_last_command = {}
 CONTROL_ARM_TTL = 15.0
@@ -162,6 +163,22 @@ def mqtt_publish(topic, value):
         log.error('MQTT publish %s: %s', topic, exc)
 
 
+def mqtt_publish_text(topic, value):
+    """Publish a plain MQTT string for Home Assistant switch and status topics."""
+    with mqtt_lock:
+        connected = mqtt_connected
+    if not connected or mqtt_client is None:
+        return
+    try:
+        info = mqtt_client.publish(topic, value, qos=1, retain=True)
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            stats['mqtt_errors'] += 1
+            log.error('MQTT publish %s rc=%s', topic, info.rc)
+    except Exception as exc:
+        stats['mqtt_errors'] += 1
+        log.error('MQTT publish %s: %s', topic, exc)
+
+
 def publish(func, addr, values):
     mqtt_publish(f'GHP/{func}/240/{addr}', list(values))
 
@@ -196,7 +213,9 @@ def on_connect(client, userdata, flags, reason_code, properties):
         for (func, addr), values in cached:
             publish(func, addr, values)
         republish_diagnostics()
-        mqtt_publish(POWER_STATUS_TOPIC, 'WAITING_FOR_STATE')
+        # A retained ON/OFF may be from a previous run. Wait for a fresh F0/2000 read.
+        mqtt_publish_text(POWER_AVAIL_TOPIC, 'offline')
+        mqtt_publish_text(POWER_STATUS_TOPIC, 'WAITING_FOR_STATE')
     else:
         log.error('MQTT: ошибка подключения %s', reason_code)
 
@@ -215,37 +234,37 @@ def on_message(client, userdata, message):
     now = time.monotonic()
     if topic == POWER_COMMAND_TOPIC:
         if payload not in ('ON', 'OFF'):
-            log.warning('POWER REJECT BAD COMMAND=%s', payload[:40])
-            mqtt_publish(POWER_STATUS_TOPIC, 'REJECTED_BAD_COMMAND')
+            log.warning('POWER REJECT BAD_COMMAND=%s', payload[:40])
+            mqtt_publish_text(POWER_STATUS_TOPIC, 'REJECTED_BAD_COMMAND')
             return
         desired = 1 if payload == 'ON' else 0
         with control_guard_lock:
             if not AUTO_CONTROL_ENABLED or not EXPERIMENTAL_WRITE_ENABLED:
                 log.warning('POWER REJECT DISABLED AUTO=%s WRITE=%s', AUTO_CONTROL_ENABLED, EXPERIMENTAL_WRITE_ENABLED)
-                mqtt_publish(POWER_STATUS_TOPIC, 'DISABLED')
+                mqtt_publish_text(POWER_STATUS_TOPIC, 'DISABLED')
                 return
             if control_fault or control_job is not None:
                 log.warning('POWER REJECT BUSY_OR_FAULT FAULT=%s JOB=%s', control_fault,
                             control_job['state'] if control_job else 'NONE')
-                mqtt_publish(POWER_STATUS_TOPIC, 'BUSY_OR_FAULT')
+                mqtt_publish_text(POWER_STATUS_TOPIC, 'BUSY_OR_FAULT')
                 return
             with mqtt_lock:
                 data = last_data.get((3, 2000))
             observed = data[1] if data is not None and len(data) > 1 else None
             age = now-control_last_state_time if control_last_state_time is not None else float('inf')
             if observed not in (0, 1) or age > CONTROL_STATE_MAX_AGE:
-                log.warning('POWER REJECT STALE_STATE OBSERVED=%s AGE=%s', observed,
+                log.warning('POWER REJECT STALE_STATE VALUE=%s AGE=%s', observed,
                             f'{age:.1f}s' if age != float('inf') else 'NEVER')
-                mqtt_publish(POWER_STATUS_TOPIC, 'STALE_STATE')
+                mqtt_publish_text(POWER_STATUS_TOPIC, 'STALE_STATE')
                 return
             if observed == desired:
                 log.info('POWER ALREADY SET VALUE=%s', desired)
-                mqtt_publish(POWER_STATUS_TOPIC, 'ALREADY_SET')
+                mqtt_publish_text(POWER_STATUS_TOPIC, 'ALREADY_SET')
                 return
             prev = control_last_command.get(2001)
             if prev and prev[0] == desired and now-prev[1] < CONTROL_DUP_WINDOW:
                 log.warning('POWER DUPLICATE IGNORED VALUE=%s', desired)
-                mqtt_publish(POWER_STATUS_TOPIC, 'DUPLICATE')
+                mqtt_publish_text(POWER_STATUS_TOPIC, 'DUPLICATE')
                 return
             frame = struct.pack('>BBHH', 0xF0, 0x06, 2001, desired)
             frame += crc16(frame).to_bytes(2, 'little')
@@ -254,7 +273,7 @@ def on_message(client, userdata, message):
                            'frame': frame, 'created': now, 'state': 'QUEUED',
                            'sent_at': None, 'ready': False}
             log.warning('POWER QUEUED VALUE=%s OBSERVED=%s FRAME=%s', desired, observed, frame.hex(' '))
-            mqtt_publish(POWER_STATUS_TOPIC, 'QUEUED')
+            mqtt_publish_text(POWER_STATUS_TOPIC, 'QUEUED')
         return
     if topic == 'GHP/control/test':
         log.info('MQTT TEST RECEIVED COMMAND=%s (dry run; NO SERIAL WRITE)', payload[:80])
@@ -327,7 +346,7 @@ def control_observe(index, value):
         if value == job['value']:
             log.warning('CONTROL STATE MATCH ADDR=%s VALUE=%s PRIOR_STATE=%s (causality unproven)',
                         job['addr'], value, job['state'])
-            mqtt_publish(POWER_STATUS_TOPIC, 'CONFIRMED')
+            mqtt_publish_text(POWER_STATUS_TOPIC, 'CONFIRMED')
             control_job = None
         else:
             log.info('CONTROL STATE DIFFERENT ADDR=%s EXPECTED=%s ACTUAL=%s',
@@ -344,18 +363,17 @@ def control_tick(ser):
         state = job['state']
         if state == 'QUEUED' and now - job['created'] > CONTROL_QUEUE_TTL:
             log.warning('CONTROL QUEUE EXPIRED; NO TRANSMISSION')
-            mqtt_publish(POWER_STATUS_TOPIC, 'QUEUE_EXPIRED')
+            mqtt_publish_text(POWER_STATUS_TOPIC, 'QUEUE_EXPIRED')
             control_job = None
             return
         if state == 'DRY_RUN' and now - job['created'] >= CONTROL_VERIFY_TIMEOUT:
             log.info('CONTROL DRY RUN EXPIRED (no transmission)')
-            mqtt_publish(POWER_STATUS_TOPIC, 'DRY_RUN_EXPIRED')
             control_job = None
             return
         if state == 'SENT' and now - job['sent_at'] >= CONTROL_VERIFY_TIMEOUT:
             control_fault = True
             log.error('CONTROL VERIFY TIMEOUT; LOCKED UNTIL RESTART; OUTCOME UNKNOWN')
-            mqtt_publish(POWER_STATUS_TOPIC, 'VERIFY_TIMEOUT')
+            mqtt_publish_text(POWER_STATUS_TOPIC, 'VERIFY_TIMEOUT')
             control_job = None
             return
         if state != 'QUEUED' or not job['ready'] or control_fault:
@@ -372,14 +390,14 @@ def control_tick(ser):
             if control_job is job:
                 job['state'] = 'SENT'
                 job['sent_at'] = time.monotonic()
-        mqtt_publish(POWER_STATUS_TOPIC, 'SENT')
+        mqtt_publish_text(POWER_STATUS_TOPIC, 'SENT')
         log.warning('CONTROL SERIAL WRITE ATTEMPT=%s BYTES=%s HEX=%s NO_RETRY=True',
                     control_attempts, n, frame.hex(' '))
     except (serial.SerialException, OSError) as exc:
         with control_guard_lock:
             control_fault = True
             control_job = None
-        mqtt_publish(POWER_STATUS_TOPIC, 'WRITE_FAILED')
+        mqtt_publish_text(POWER_STATUS_TOPIC, 'WRITE_FAILED')
         log.error('CONTROL WRITE FAILED: %s; LOCKED UNTIL RESTART', exc)
 
 
@@ -394,6 +412,7 @@ def setup_mqtt():
     global mqtt_client
     mqtt_client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
                              client_id='ghp_mm08_dev', protocol=mqtt.MQTTv311)
+    mqtt_client.will_set(POWER_AVAIL_TOPIC, 'offline', qos=1, retain=True)
     mqtt_client.on_connect = on_connect
     mqtt_client.on_disconnect = on_disconnect
     mqtt_client.on_message = on_message
@@ -443,7 +462,7 @@ def cross_change(device, reg, old, new, now):
 
 
 def process_register(func, addr, values):
-    global focus_f0_total, control_last_state_time
+    global focus_f0_total, control_last_state_time, control_first_state_received
     key = (func, addr)
     publish(func, addr, values)
     with mqtt_lock:
@@ -451,8 +470,15 @@ def process_register(func, addr, values):
         last_data[key] = values
     if key == (3, 2000) and len(values) > 1 and values[1] in (0, 1):
         control_last_state_time = time.monotonic()
-        if old is None or len(old) < 2 or old[1] != values[1]:
-            mqtt_publish(POWER_STATE_TOPIC, 'ON' if values[1] else 'OFF')
+        first = not control_first_state_received
+        control_first_state_received = True
+        if first or old is None or len(old) < 2 or old[1] != values[1]:
+            mqtt_publish_text(POWER_STATE_TOPIC, 'ON' if values[1] else 'OFF')
+        if first:
+            mqtt_publish_text(POWER_AVAIL_TOPIC, 'online')
+            with control_guard_lock:
+                if control_job is None and not control_fault:
+                    mqtt_publish_text(POWER_STATUS_TOPIC, 'IDLE')
     if old is None:
         if not CONTROL_TRACE or key in ((10, 1000), (3, 2000)):
             log.info('NEW FUNC=%s ADDR=%s DATA=%s', func, addr, values)
@@ -563,9 +589,6 @@ def expire_requests():
 
 
 def add_request(slave, addr, count):
-    global control_2000_last_request
-    if slave == 0xF0 and addr == 2000:
-        control_2000_last_request = time.monotonic()
     expire_requests()
     if len(pending) >= MAX_PENDING:
         req = pending.popleft()
