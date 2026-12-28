@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 v4.0.5 Parser Fix: RS485 listener and confirmed MQTT control.
+"""GHP-MM08 v4.0.6 Diagnostic TX: RS485 listener and confirmed MQTT control.
 
 Only one adapter process may access the shared serial bus. A single serial
 write is attempted per accepted command; no automatic retries are made.
@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '4.0.5'
+VERSION = '4.0.6'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -71,6 +71,25 @@ control_attempts = 0
 control_last_state_time = None
 control_first_state_received = False
 control_last_command = {}
+# Passive TX evidence. Frame directions cannot be determined from a single adapter.
+from collections import deque as _deque
+tx_recent_frames = _deque(maxlen=12)
+tx_trace = None
+
+def tx_frame_seen(kind, packet):
+    now = time.monotonic()
+    tx_recent_frames.append((now, kind, bytes(packet)))
+    trace = tx_trace
+    if kind == 'write06' and trace is not None and now - trace['started'] <= 3:
+        log.warning('TX OBSERVED06 AGE=%.3fs MATCHES_COMMAND=%s RAW=%s '
+                    '(direction/ACK unproven)',
+                    now-trace['started'], packet == trace['frame'], packet.hex(' '))
+
+def tx_recent_context():
+    now = time.monotonic()
+    return ' | '.join(f'{now-t:.3f}s {kind} {packet.hex(" ")}'
+                    for t, kind, packet in tx_recent_frames)
+
 
 
 
@@ -217,6 +236,7 @@ def on_message(client, userdata, message):
                        'frame': frame, 'created': now, 'state': 'QUEUED',
                        'sent_at': None, 'ready': False, 'kind': kind,
                        'status_topic': status_topic}
+        log.warning('TX QUEUED ADDR=%s VALUE=%s OBSERVED=%s STATE_AGE=%.2fs', addr, desired, observed, age)
         log.warning('%s QUEUED ADDR=%s VALUE=%s OBSERVED=%s FRAME=%s',
                     kind, addr, desired, observed, frame.hex(' '))
         mqtt_publish_text(status_topic, 'QUEUED')
@@ -228,6 +248,9 @@ def control_observe(index, value):
         if job is None or job['index'] != index:
             return
         if value == job['value']:
+            log.warning('TX STATE MATCH ADDR=%s EXPECTED=%s AGE_AFTER_SEND=%s',
+                        job['addr'], value,
+                        f"{time.monotonic()-job['sent_at']:.3f}s" if job['sent_at'] is not None else 'NOT_SENT')
             log.warning('CONTROL STATE MATCH ADDR=%s VALUE=%s PRIOR_STATE=%s (causality unproven)',
                         job['addr'], value, job['state'])
             mqtt_publish_text(job['status_topic'], 'CONFIRMED')
@@ -255,6 +278,14 @@ def control_tick(ser):
             return
         if state == 'SENT' and now - job['sent_at'] >= CONTROL_VERIFY_TIMEOUT:
             control_fault = True
+            with mqtt_lock:
+                data = last_data.get((3, 2000))
+            actual = data[job['index']] if data and len(data) > job['index'] else None
+            state_age = now-control_last_state_time if control_last_state_time is not None else None
+            log.error('TX TIMEOUT ADDR=%s EXPECTED=%s OBSERVED=%s STATE_AGE=%s SEND_AGE=%.2fs',
+                      job['addr'], job['value'], actual,
+                      f'{state_age:.2f}s' if state_age is not None else 'NEVER',
+                      now-job['sent_at'])
             log.error('CONTROL VERIFY TIMEOUT; LOCKED UNTIL RESTART; OUTCOME UNKNOWN')
             mqtt_publish_text(job['status_topic'], 'VERIFY_TIMEOUT')
             control_job = None
@@ -262,11 +293,20 @@ def control_tick(ser):
         if state != 'QUEUED' or not job['ready'] or control_fault:
             return
         # Exactly one attempt. A preceding response is not collision-free bus arbitration.
+        log.warning('TX READY ADDR=%s WAIT=%.3fs', job['addr'], now-job['created'])
         job['state'] = 'ATTEMPTING'
         control_attempts += 1
         frame = job['frame']
+    global tx_trace
+    started = time.monotonic()
+    tx_trace = {'started': started, 'frame': frame}
+    log.warning('TX START ADDR=%s VALUE=%s LAST_FRAMES=%s',
+                job['addr'], job['value'], tx_recent_context())
     try:
         n = ser.write(frame)
+        log.warning('TX COMPLETE WRITTEN=%s EXPECTED_BYTES=%s DURATION=%.4fs '
+                    '(write return does not prove delivery)',
+                    n, len(frame), time.monotonic()-started)
         if n != len(frame):
             raise serial.SerialException('short write %s/%s' % (n, len(frame)))
         with control_guard_lock:
@@ -329,8 +369,7 @@ def handle_response(packet):
     if index is None:
         stats['unmatched'] += 1
         if stats['unmatched'] <= 5 or stats['unmatched'] % 50 == 0:
-            log.warning('DIAG UNMATCHED RESPONSE SLAVE=%02X COUNT=%s PENDING=%s RAW=%s',
-                        slave, count, len(pending), packet.hex(' '))
+            log.warning('UNMATCHED RESPONSE COUNT=%s', count)
         return
     req = pending[index]
     del pending[index]
@@ -366,16 +405,13 @@ def identify_frame(buf):
             return 'wait', 0, None
         return ('valid', 5, 'exception03' if func == 0x83 else 'exception16') if crc_ok(buf[:5]) else ('invalid', 1, None)
     if func in (0x03, 0x04):
-        # Both requests and replies start with slave/function. The third byte
-        # of a request is the register-address high byte, NOT a byte count.
-        # Never discard a possible request until its 8 bytes have arrived.
+        # Wait for full 8-byte request before interpreting byte 3 as response length.
         if len(buf) < 8:
             return 'wait', 0, None
-        if crc_ok(buf[:8]):
+        if len(buf) >= 8 and crc_ok(buf[:8]):
             addr, count = struct.unpack('>HH', buf[2:6])
             if 1 <= count <= 125:
                 return 'valid', 8, f'request{func:02X}'
-        # An 8-byte request was not CRC-valid. Check whether it is a response.
         byte_count = buf[2]
         if not 0 < byte_count <= 250 or byte_count % 2:
             return 'invalid', 1, None
@@ -471,10 +507,7 @@ def decode_buffer(buf):
         packet = bytes(buf[:size])
         slave = packet[0]
         stats['valid'] += 1
-        if kind == 'request03' and slave == 0xF0:
-            addr_debug, count_debug = struct.unpack('>HH', packet[2:6])
-            if addr_debug == 2000 and stats['valid'] <= 50:
-                log.info('DIAG F0/2000 REQUEST RECOGNIZED COUNT=%s HEX=%s', count_debug, packet.hex(' '))
+        tx_frame_seen(kind, packet)
         if kind == 'write16':
             addr = struct.unpack('>H', packet[2:4])[0]
             count = packet[6] // 2
@@ -496,7 +529,7 @@ def decode_buffer(buf):
 def main():
     global control_fault
     log.info('GHP-MM08 MQTT Bridge v%s', VERSION)
-    log.info('PARSER_FIX_03_04_WAIT_FOR_8_BYTES=True')
+    log.info('PARSER_FIX_03_04_WAIT_FOR_8_BYTES=True TX_DIAGNOSTICS=True')
     log.info('CONTROL_QUEUE_TTL=%.1fs AUTO_CONTROL_ENABLED=%s',
              CONTROL_QUEUE_TTL, AUTO_CONTROL_ENABLED)
     log.warning('EXPERIMENTAL WRITE ENABLED=%s; AUTO_CONTROL=%s; shared RS485 collision risk',
