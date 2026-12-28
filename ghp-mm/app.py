@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 v4.0.3 Diagnostic: RS485 listener and confirmed MQTT control.
+"""GHP-MM08 v4.0.4 Raw Capture: RS485 listener and confirmed MQTT control.
 
 Only one adapter process may access the shared serial bus. A single serial
 write is attempted per accepted command; no automatic retries are made.
@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '4.0.3'
+VERSION = '4.0.4'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -74,6 +74,45 @@ control_last_command = {}
 # Passive diagnostic ring buffer: no new Modbus traffic.
 from collections import deque as _deque
 frame_history = _deque(maxlen=16)
+# Rolling raw read() chunks. These are actual bytes as delivered by the adapter,
+# not reconstructed Modbus frames. Bound memory and diagnostic output.
+raw_history = _deque(maxlen=256)
+raw_capture_events = 0
+raw_capture_last = 0.0
+RAW_CAPTURE_SECONDS = 2.0
+RAW_CAPTURE_MAX_BYTES = 1024
+RAW_CAPTURE_MIN_GAP = 10.0
+
+def record_raw_chunk(data):
+    if not data:
+        return
+    now = time.monotonic()
+    raw_history.append((now, bytes(data)))
+    while raw_history and now - raw_history[0][0] > RAW_CAPTURE_SECONDS:
+        raw_history.popleft()
+
+def report_raw_capture(reason):
+    global raw_capture_events, raw_capture_last
+    now = time.monotonic()
+    raw_capture_events += 1
+    if now - raw_capture_last < RAW_CAPTURE_MIN_GAP:
+        return
+    raw_capture_last = now
+    chunks = [(t, data) for t, data in raw_history if now-t <= RAW_CAPTURE_SECONDS]
+    selected = []
+    remaining = RAW_CAPTURE_MAX_BYTES
+    for t, data in reversed(chunks):
+        if remaining <= 0:
+            break
+        part = data[-remaining:]
+        selected.append((t, part))
+        remaining -= len(part)
+    selected.reverse()
+    log.warning('DIAG RAW CAPTURE REASON=%s EVENT=%s CHUNKS=%s BYTES=%s WINDOW=%.1fs',
+                reason, raw_capture_events, len(selected), sum(len(x) for _, x in selected), RAW_CAPTURE_SECONDS)
+    for t, data in selected:
+        log.warning('DIAG RAW CHUNK AGE=%.3fs LENGTH=%s HEX=%s', now-t, len(data), data.hex(' '))
+
 diag_last_f0_request = None
 diag_last_f0_response = None
 diag_f0_requests = 0
@@ -387,6 +426,7 @@ def handle_response(packet):
             log.warning('DIAG UNMATCHED RESPONSE SLAVE=%02X COUNT=%s PENDING=%s RAW=%s',
                         slave, count, len(pending), packet.hex(' '))
             log.warning('DIAG RECENT FRAMES %s', diag_context())
+            report_raw_capture('UNMATCHED_F0')
         return
     req = pending[index]
     del pending[index]
@@ -570,6 +610,7 @@ def main():
                 if waiting:
                     data = ser.read(min(waiting, 4096))
                     stats['rx_bytes'] += len(data)
+                    record_raw_chunk(data)
                     rx.extend(data)
                     decode_buffer(rx)
                     if len(rx) > MAX_BUFFER:
@@ -577,6 +618,7 @@ def main():
                         rx.clear()
                         pending.clear()
                         log.warning('Serial buffer overflow: reset')
+                        report_raw_capture('BUFFER_OVERFLOW')
                 expire_requests()
                 diag_f0_summary()
                 control_tick(ser)
