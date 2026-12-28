@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 v4.0.4 Raw Capture: RS485 listener and confirmed MQTT control.
+"""GHP-MM08 v4.0.5 Parser Fix: RS485 listener and confirmed MQTT control.
 
 Only one adapter process may access the shared serial bus. A single serial
 write is attempted per accepted command; no automatic retries are made.
@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '4.0.4'
+VERSION = '4.0.5'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -71,63 +71,6 @@ control_attempts = 0
 control_last_state_time = None
 control_first_state_received = False
 control_last_command = {}
-# Passive diagnostic ring buffer: no new Modbus traffic.
-from collections import deque as _deque
-frame_history = _deque(maxlen=16)
-# Rolling raw read() chunks. These are actual bytes as delivered by the adapter,
-# not reconstructed Modbus frames. Bound memory and diagnostic output.
-raw_history = _deque(maxlen=256)
-raw_capture_events = 0
-raw_capture_last = 0.0
-RAW_CAPTURE_SECONDS = 2.0
-RAW_CAPTURE_MAX_BYTES = 1024
-RAW_CAPTURE_MIN_GAP = 10.0
-
-def record_raw_chunk(data):
-    if not data:
-        return
-    now = time.monotonic()
-    raw_history.append((now, bytes(data)))
-    while raw_history and now - raw_history[0][0] > RAW_CAPTURE_SECONDS:
-        raw_history.popleft()
-
-def report_raw_capture(reason):
-    global raw_capture_events, raw_capture_last
-    now = time.monotonic()
-    raw_capture_events += 1
-    if now - raw_capture_last < RAW_CAPTURE_MIN_GAP:
-        return
-    raw_capture_last = now
-    chunks = [(t, data) for t, data in raw_history if now-t <= RAW_CAPTURE_SECONDS]
-    selected = []
-    remaining = RAW_CAPTURE_MAX_BYTES
-    for t, data in reversed(chunks):
-        if remaining <= 0:
-            break
-        part = data[-remaining:]
-        selected.append((t, part))
-        remaining -= len(part)
-    selected.reverse()
-    log.warning('DIAG RAW CAPTURE REASON=%s EVENT=%s CHUNKS=%s BYTES=%s WINDOW=%.1fs',
-                reason, raw_capture_events, len(selected), sum(len(x) for _, x in selected), RAW_CAPTURE_SECONDS)
-    for t, data in selected:
-        log.warning('DIAG RAW CHUNK AGE=%.3fs LENGTH=%s HEX=%s', now-t, len(data), data.hex(' '))
-
-diag_last_f0_request = None
-diag_last_f0_response = None
-diag_f0_requests = 0
-diag_f0_responses = 0
-diag_last_summary = 0.0
-
-def diag_frame(kind, packet):
-    now = time.monotonic()
-    frame_history.append((now, kind, bytes(packet)))
-
-def diag_context():
-    now = time.monotonic()
-    return ' | '.join(f'{now-t:.3f}s ago {kind} {packet.hex(" ")}'
-                      for t, kind, packet in list(frame_history)[-8:])
-
 
 
 
@@ -274,7 +217,6 @@ def on_message(client, userdata, message):
                        'frame': frame, 'created': now, 'state': 'QUEUED',
                        'sent_at': None, 'ready': False, 'kind': kind,
                        'status_topic': status_topic}
-        log.warning('DIAG CONTROL QUEUED ADDR=%s EXPECTED=%s OBSERVED=%s AGE=%.2fs', addr, desired, observed, age)
         log.warning('%s QUEUED ADDR=%s VALUE=%s OBSERVED=%s FRAME=%s',
                     kind, addr, desired, observed, frame.hex(' '))
         mqtt_publish_text(status_topic, 'QUEUED')
@@ -286,9 +228,6 @@ def control_observe(index, value):
         if job is None or job['index'] != index:
             return
         if value == job['value']:
-            log.warning('DIAG CONTROL CONFIRMED ADDR=%s EXPECTED=%s SENT_AGE=%s',
-                        job['addr'], value,
-                        f"{time.monotonic()-job['sent_at']:.2f}s" if job['sent_at'] is not None else 'NOT_SENT')
             log.warning('CONTROL STATE MATCH ADDR=%s VALUE=%s PRIOR_STATE=%s (causality unproven)',
                         job['addr'], value, job['state'])
             mqtt_publish_text(job['status_topic'], 'CONFIRMED')
@@ -316,15 +255,6 @@ def control_tick(ser):
             return
         if state == 'SENT' and now - job['sent_at'] >= CONTROL_VERIFY_TIMEOUT:
             control_fault = True
-            with mqtt_lock:
-                snapshot = last_data.get((3, 2000))
-            observed = snapshot[job['index']] if snapshot and len(snapshot) > job['index'] else None
-            state_age = now-control_last_state_time if control_last_state_time is not None else None
-            log.error('DIAG CONTROL TIMEOUT ADDR=%s EXPECTED=%s OBSERVED=%s STATE_AGE=%s '
-                      'F0_REQUESTS=%s F0_RESPONSES=%s UNMATCHED=%s',
-                      job['addr'], job['value'], observed,
-                      f'{state_age:.2f}s' if state_age is not None else 'NEVER',
-                      diag_f0_requests, diag_f0_responses, stats['unmatched'])
             log.error('CONTROL VERIFY TIMEOUT; LOCKED UNTIL RESTART; OUTCOME UNKNOWN')
             mqtt_publish_text(job['status_topic'], 'VERIFY_TIMEOUT')
             control_job = None
@@ -344,7 +274,6 @@ def control_tick(ser):
                 job['state'] = 'SENT'
                 job['sent_at'] = time.monotonic()
         mqtt_publish_text(job['status_topic'], 'SENT')
-        log.warning('DIAG CONTROL SENT ADDR=%s EXPECTED=%s QUEUE_AGE=%.2fs', job['addr'], job['value'], job['sent_at']-job['created'])
         log.warning('CONTROL SERIAL WRITE ATTEMPT=%s BYTES=%s HEX=%s NO_RETRY=True',
                     control_attempts, n, frame.hex(' '))
     except (serial.SerialException, OSError) as exc:
@@ -375,25 +304,11 @@ def setup_mqtt():
     mqtt_client.loop_start()
     log.info('MQTT connect: %s:%s', MQTT_HOST, MQTT_PORT)
 
-def diag_f0_summary():
-    global diag_last_summary
-    now = time.monotonic()
-    if now - diag_last_summary < 60:
-        return
-    diag_last_summary = now
-    log.info('DIAG F0/2000 SUMMARY REQUESTS=%s RESPONSES=%s UNMATCHED=%s INVALID_FRAMES=%s '
-             'PENDING=%s LAST_REQUEST_AGE=%s LAST_RESPONSE_AGE=%s',
-             diag_f0_requests, diag_f0_responses, stats['unmatched'], stats['invalid'], len(pending),
-             f'{now-diag_last_f0_request:.2f}s' if diag_last_f0_request is not None else 'NEVER',
-             f'{now-diag_last_f0_response:.2f}s' if diag_last_f0_response is not None else 'NEVER')
-
 def expire_requests():
     now = time.monotonic()
     while pending and now - pending[0]['time'] > REQUEST_TIMEOUT:
         req = pending.popleft()
         requests[req['addr']]['timeouts'] += 1
-        if req['slave'] == 0xF0 and req['addr'] == 2000:
-            log.warning('DIAG F0/2000 REQUEST TIMEOUT AGE=%.2fs', now-req['time'])
 
 def add_request(slave, addr, count):
     expire_requests()
@@ -403,15 +318,6 @@ def add_request(slave, addr, count):
         stats['queue_overflows'] += 1
     pending.append(dict(slave=slave, addr=addr, count=count, time=time.monotonic()))
     requests[addr]['requests'] += 1
-    if slave == 0xF0 and addr == 2000:
-        global diag_last_f0_request, diag_f0_requests
-        now = time.monotonic()
-        interval = now-diag_last_f0_request if diag_last_f0_request is not None else None
-        diag_last_f0_request = now
-        diag_f0_requests += 1
-        if diag_f0_requests <= 3 or diag_f0_requests % 50 == 0:
-            log.info('DIAG F0/2000 REQUEST COUNT=%s REGISTERS=%s INTERVAL=%s',
-                     diag_f0_requests, count, f'{interval:.2f}s' if interval is not None else 'FIRST')
 
 def handle_response(packet):
     slave = packet[0]
@@ -425,30 +331,16 @@ def handle_response(packet):
         if stats['unmatched'] <= 5 or stats['unmatched'] % 50 == 0:
             log.warning('DIAG UNMATCHED RESPONSE SLAVE=%02X COUNT=%s PENDING=%s RAW=%s',
                         slave, count, len(pending), packet.hex(' '))
-            log.warning('DIAG RECENT FRAMES %s', diag_context())
-            report_raw_capture('UNMATCHED_F0')
         return
     req = pending[index]
     del pending[index]
     requests[req['addr']]['responses'] += 1
-    if slave == 0xF0 and req['addr'] == 2000:
-        global diag_last_f0_response, diag_f0_responses
-        now = time.monotonic()
-        interval = now-diag_last_f0_response if diag_last_f0_response is not None else None
-        diag_last_f0_response = now
-        diag_f0_responses += 1
-        if diag_f0_responses <= 3 or diag_f0_responses % 50 == 0:
-            log.info('DIAG F0/2000 RESPONSE COUNT=%s LATENCY=%.3fs INTERVAL=%s VALUES=%s',
-                     diag_f0_responses, now-req['time'],
-                     f'{interval:.2f}s' if interval is not None else 'FIRST', values)
     if slave == 0xF0:
         process_register(3, req['addr'], values)
         if req['addr'] == 2000:
             with control_guard_lock:
                 if control_job is not None and control_job['state'] == 'QUEUED':
                     control_job['ready'] = True
-                    log.warning('DIAG CONTROL READY ADDR=%s EXPECTED=%s RESPONSE_LATENCY=%.3fs',
-                                control_job['addr'], control_job['value'], time.monotonic()-req['time'])
                     log.warning('CONTROL QUEUE READY FROM F0/2000 RESPONSE AGE=%.2fs',
                                 time.monotonic()-control_job['created'])
 
@@ -474,12 +366,16 @@ def identify_frame(buf):
             return 'wait', 0, None
         return ('valid', 5, 'exception03' if func == 0x83 else 'exception16') if crc_ok(buf[:5]) else ('invalid', 1, None)
     if func in (0x03, 0x04):
-        if len(buf) < 3:
+        # Both requests and replies start with slave/function. The third byte
+        # of a request is the register-address high byte, NOT a byte count.
+        # Never discard a possible request until its 8 bytes have arrived.
+        if len(buf) < 8:
             return 'wait', 0, None
-        if len(buf) >= 8 and crc_ok(buf[:8]):
+        if crc_ok(buf[:8]):
             addr, count = struct.unpack('>HH', buf[2:6])
             if 1 <= count <= 125:
                 return 'valid', 8, f'request{func:02X}'
+        # An 8-byte request was not CRC-valid. Check whether it is a response.
         byte_count = buf[2]
         if not 0 < byte_count <= 250 or byte_count % 2:
             return 'invalid', 1, None
@@ -575,7 +471,10 @@ def decode_buffer(buf):
         packet = bytes(buf[:size])
         slave = packet[0]
         stats['valid'] += 1
-        diag_frame(kind, packet)
+        if kind == 'request03' and slave == 0xF0:
+            addr_debug, count_debug = struct.unpack('>HH', packet[2:6])
+            if addr_debug == 2000 and stats['valid'] <= 50:
+                log.info('DIAG F0/2000 REQUEST RECOGNIZED COUNT=%s HEX=%s', count_debug, packet.hex(' '))
         if kind == 'write16':
             addr = struct.unpack('>H', packet[2:4])[0]
             count = packet[6] // 2
@@ -597,6 +496,7 @@ def decode_buffer(buf):
 def main():
     global control_fault
     log.info('GHP-MM08 MQTT Bridge v%s', VERSION)
+    log.info('PARSER_FIX_03_04_WAIT_FOR_8_BYTES=True')
     log.info('CONTROL_QUEUE_TTL=%.1fs AUTO_CONTROL_ENABLED=%s',
              CONTROL_QUEUE_TTL, AUTO_CONTROL_ENABLED)
     log.warning('EXPERIMENTAL WRITE ENABLED=%s; AUTO_CONTROL=%s; shared RS485 collision risk',
@@ -610,7 +510,6 @@ def main():
                 if waiting:
                     data = ser.read(min(waiting, 4096))
                     stats['rx_bytes'] += len(data)
-                    record_raw_chunk(data)
                     rx.extend(data)
                     decode_buffer(rx)
                     if len(rx) > MAX_BUFFER:
@@ -618,9 +517,7 @@ def main():
                         rx.clear()
                         pending.clear()
                         log.warning('Serial buffer overflow: reset')
-                        report_raw_capture('BUFFER_OVERFLOW')
                 expire_requests()
-                diag_f0_summary()
                 control_tick(ser)
                 time.sleep(READ_DELAY)
             except (serial.SerialException, OSError) as exc:
