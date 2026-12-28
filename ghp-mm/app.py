@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GHP-MM08 v4.0.1 Stable: RS485 listener and confirmed MQTT control.
+"""GHP-MM08 v4.0.2 Diagnostic: RS485 listener and confirmed MQTT control.
 
 Only one adapter process may access the shared serial bus. A single serial
 write is attempted per accepted command; no automatic retries are made.
@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 import serial
 import paho.mqtt.client as mqtt
 
-VERSION = '4.0.1'
+VERSION = '4.0.2'
 PORT = '/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG009VVA-if00-port0'
 BAUD = 9600
 MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD = 'core-mosquitto', 1883, '', ''
@@ -71,6 +71,15 @@ control_attempts = 0
 control_last_state_time = None
 control_first_state_received = False
 control_last_command = {}
+# Passive diagnostics: timestamps and counters only; never generate Modbus requests.
+diag_last_f0_request = None
+diag_last_f0_response = None
+diag_last_f0_values = None
+diag_last_f0_request_interval = None
+diag_last_f0_response_interval = None
+diag_f0_requests = 0
+diag_f0_responses = 0
+
 
 
 
@@ -217,6 +226,8 @@ def on_message(client, userdata, message):
                        'frame': frame, 'created': now, 'state': 'QUEUED',
                        'sent_at': None, 'ready': False, 'kind': kind,
                        'status_topic': status_topic}
+        log.warning('DIAG CONTROL QUEUED ADDR=%s EXPECTED=%s OBSERVED=%s STATE_AGE=%.2fs',
+                    addr, desired, observed, age)
         log.warning('%s QUEUED ADDR=%s VALUE=%s OBSERVED=%s FRAME=%s',
                     kind, addr, desired, observed, frame.hex(' '))
         mqtt_publish_text(status_topic, 'QUEUED')
@@ -228,6 +239,9 @@ def control_observe(index, value):
         if job is None or job['index'] != index:
             return
         if value == job['value']:
+            log.warning('DIAG CONTROL CONFIRMED ADDR=%s EXPECTED=%s ACTUAL=%s SENT_AGE=%s',
+                        job['addr'], job['value'], value,
+                        f"{time.monotonic()-job['sent_at']:.2f}s" if job['sent_at'] is not None else 'NOT_SENT')
             log.warning('CONTROL STATE MATCH ADDR=%s VALUE=%s PRIOR_STATE=%s (causality unproven)',
                         job['addr'], value, job['state'])
             mqtt_publish_text(job['status_topic'], 'CONFIRMED')
@@ -255,6 +269,15 @@ def control_tick(ser):
             return
         if state == 'SENT' and now - job['sent_at'] >= CONTROL_VERIFY_TIMEOUT:
             control_fault = True
+            with mqtt_lock:
+                snapshot = last_data.get((3, 2000))
+            actual = snapshot[job['index']] if snapshot is not None and len(snapshot) > job['index'] else None
+            state_age = (now-control_last_state_time) if control_last_state_time is not None else None
+            log.error('DIAG CONTROL TIMEOUT ADDR=%s EXPECTED=%s LAST_OBSERVED=%s STATE_AGE=%s '
+                      'SENT_AGE=%.2fs F0_REQUESTS=%s F0_RESPONSES=%s UNMATCHED=%s',
+                      job['addr'], job['value'], actual,
+                      f'{state_age:.2f}s' if state_age is not None else 'NEVER',
+                      now-job['sent_at'], diag_f0_requests, diag_f0_responses, stats['unmatched'])
             log.error('CONTROL VERIFY TIMEOUT; LOCKED UNTIL RESTART; OUTCOME UNKNOWN')
             mqtt_publish_text(job['status_topic'], 'VERIFY_TIMEOUT')
             control_job = None
@@ -274,6 +297,8 @@ def control_tick(ser):
                 job['state'] = 'SENT'
                 job['sent_at'] = time.monotonic()
         mqtt_publish_text(job['status_topic'], 'SENT')
+        log.warning('DIAG CONTROL SENT ADDR=%s EXPECTED=%s QUEUE_AGE=%.2fs',
+                    job['addr'], job['value'], job['sent_at']-job['created'])
         log.warning('CONTROL SERIAL WRITE ATTEMPT=%s BYTES=%s HEX=%s NO_RETRY=True',
                     control_attempts, n, frame.hex(' '))
     except (serial.SerialException, OSError) as exc:
@@ -304,11 +329,45 @@ def setup_mqtt():
     mqtt_client.loop_start()
     log.info('MQTT connect: %s:%s', MQTT_HOST, MQTT_PORT)
 
+def diag_f0_request(addr, count):
+    global diag_last_f0_request, diag_last_f0_request_interval, diag_f0_requests
+    if addr != 2000:
+        return
+    now = time.monotonic()
+    diag_last_f0_request_interval = now - diag_last_f0_request if diag_last_f0_request is not None else None
+    diag_last_f0_request = now
+    diag_f0_requests += 1
+    if diag_f0_requests <= 3 or diag_f0_requests % 50 == 0:
+        log.info('DIAG F0/2000 REQUEST COUNT=%s REGISTERS=%s INTERVAL=%s PENDING=%s',
+                 diag_f0_requests, count,
+                 f'{diag_last_f0_request_interval:.2f}s' if diag_last_f0_request_interval is not None else 'FIRST',
+                 len(pending))
+
+
+def diag_f0_response(req, values):
+    global diag_last_f0_response, diag_last_f0_response_interval, diag_f0_responses, diag_last_f0_values
+    if req['addr'] != 2000:
+        return
+    now = time.monotonic()
+    diag_last_f0_response_interval = now-diag_last_f0_response if diag_last_f0_response is not None else None
+    diag_last_f0_response = now
+    diag_last_f0_values = tuple(values)
+    diag_f0_responses += 1
+    if diag_f0_responses <= 3 or diag_f0_responses % 50 == 0:
+        log.info('DIAG F0/2000 RESPONSE COUNT=%s LATENCY=%.3fs INTERVAL=%s VALUES=%s',
+                 diag_f0_responses, now-req['time'],
+                 f'{diag_last_f0_response_interval:.2f}s' if diag_last_f0_response_interval is not None else 'FIRST',
+                 diag_last_f0_values)
+
+
 def expire_requests():
     now = time.monotonic()
     while pending and now - pending[0]['time'] > REQUEST_TIMEOUT:
         req = pending.popleft()
         requests[req['addr']]['timeouts'] += 1
+        if req['slave'] == 0xF0 and req['addr'] == 2000:
+            log.warning('DIAG F0/2000 REQUEST TIMEOUT AGE=%.2fs COUNT=%s',
+                        now-req['time'], req['count'])
 
 def add_request(slave, addr, count):
     expire_requests()
@@ -318,6 +377,8 @@ def add_request(slave, addr, count):
         stats['queue_overflows'] += 1
     pending.append(dict(slave=slave, addr=addr, count=count, time=time.monotonic()))
     requests[addr]['requests'] += 1
+    if slave == 0xF0:
+        diag_f0_request(addr, count)
 
 def handle_response(packet):
     slave = packet[0]
@@ -329,17 +390,25 @@ def handle_response(packet):
     if index is None:
         stats['unmatched'] += 1
         if stats['unmatched'] <= 5 or stats['unmatched'] % 50 == 0:
-            log.warning('UNMATCHED RESPONSE COUNT=%s', count)
+            log.warning('DIAG UNMATCHED RESPONSE SLAVE=%02X COUNT=%s PENDING=%s '
+                        'F0_LAST_REQUEST_AGE=%s F0_LAST_RESPONSE_AGE=%s',
+                        slave, count, len(pending),
+                        f'{time.monotonic()-diag_last_f0_request:.2f}s' if diag_last_f0_request is not None else 'NEVER',
+                        f'{time.monotonic()-diag_last_f0_response:.2f}s' if diag_last_f0_response is not None else 'NEVER')
         return
     req = pending[index]
     del pending[index]
     requests[req['addr']]['responses'] += 1
+    if slave == 0xF0:
+        diag_f0_response(req, values)
     if slave == 0xF0:
         process_register(3, req['addr'], values)
         if req['addr'] == 2000:
             with control_guard_lock:
                 if control_job is not None and control_job['state'] == 'QUEUED':
                     control_job['ready'] = True
+                    log.warning('DIAG CONTROL READY EXPECTED=%s ADDR=%s RESPONSE_AGE=%.2fs',
+                                control_job['value'], control_job['addr'], time.monotonic()-req['time'])
                     log.warning('CONTROL QUEUE READY FROM F0/2000 RESPONSE AGE=%.2fs',
                                 time.monotonic()-control_job['created'])
 
